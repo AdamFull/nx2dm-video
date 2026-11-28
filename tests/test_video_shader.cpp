@@ -193,7 +193,7 @@ TEST_CASE("video shader: a grey frame converts to grey (BT.709)") {
 
   const gfx::shader_handle shader = load_video(device);
   if (!shader.valid())
-    SKIP("shaders are not built in this configuration");
+    SKIP_UNBUILT("shaders are not built in this configuration");
 
   const gfx::texture_handle luma =
       make_luma(device, std::vector<u8>(TARGET * TARGET, 220u));
@@ -236,7 +236,7 @@ TEST_CASE("video shader: the colour matrix and range change the result") {
 
   const gfx::shader_handle shader = load_video(device);
   if (!shader.valid())
-    SKIP("shaders are not built in this configuration");
+    SKIP_UNBUILT("shaders are not built in this configuration");
 
   const gfx::texture_handle luma =
       make_luma(device, std::vector<u8>(TARGET * TARGET, 128u));
@@ -286,7 +286,7 @@ TEST_CASE("video shader: the chroma channels convert, right way up") {
 
   const gfx::shader_handle shader = load_video(device);
   if (!shader.valid())
-    SKIP("shaders are not built in this configuration");
+    SKIP_UNBUILT("shaders are not built in this configuration");
 
   std::vector<u8> y(nx::cast<usize>(TARGET) * TARGET, 16u);
   for (u32 row = 0; row < TARGET / 2; ++row)
