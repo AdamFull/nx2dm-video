@@ -6,6 +6,8 @@
 #include "video/video_webm.h"
 
 #include "core/foundation/platform/filesystem.h"
+#include "core/foundation/serialization/json.h"
+#include "core/foundation/strings/format.h"
 #include "core/foundation/vfs/vfs.h"
 
 #include <span>
@@ -170,6 +172,28 @@ TEST_CASE(
   CHECK_FALSE(nxm::video::load_video_clip("/demo.nxvid", clip));
   files.device->add("/movie.video.nxb", nx::blob<u8>{});
   CHECK_FALSE(nxm::video::read_video_file("/movie.webm", encoded));
+}
+
+TEST_CASE("video assets: the clip schema says what the reader takes") {
+  const nx::json::value schema = nxm::video::video_clip_schema();
+  CHECK(schema["version"].get_u64() == nxm::video::VIDEO_ASSET_VERSION);
+  const nx::json::value &fields = schema["document"]["fields"];
+  REQUIRE(fields.size() == 2u);
+  CHECK(fields[0]["key"].get_string() == "source");
+  CHECK(fields[0]["kind"].get_string() == "path");
+  CHECK(fields[1]["key"].get_string() == "loop");
+
+  nx::string text = R"({"source": "/a.webm")";
+  for (const nx::json::value &field : fields.as_array())
+    if (field["key"].get_string() != "source")
+      text += nx::format(R"(, "{}": {})", field["key"].get_string(),
+                         nx::json::write(field["default"]));
+  text += "}";
+  nxm::video::VideoClip clip;
+  nx::string error;
+  CHECK(nxm::video::parse_video_clip(text.view(), clip, &error));
+  CHECK(error.empty());
+  CHECK(clip.loop == nxm::video::VideoClip{}.loop);
 }
 
 TEST_CASE("video assets: development falls back only when cooked is absent") {

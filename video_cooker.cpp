@@ -24,7 +24,7 @@ inline constexpr nx::asset_contract::Format VIDEO_FORMATS[] = {
 }
 
 [[nodiscard]] bool cook_clip(const CookContext &context, CookOutputs &) {
-  const auto text = fs::file_read_text(context.source);
+  const auto text = read_source_text(context, context.source);
   if (!text)
     return false;
   const auto normalized = nx::json::normalize_asset_document(text->view());
@@ -41,7 +41,7 @@ inline constexpr nx::asset_contract::Format VIDEO_FORMATS[] = {
 }
 
 [[nodiscard]] bool cook_media(const CookContext &context, CookOutputs &) {
-  const auto encoded = fs::file_read(context.source);
+  const auto encoded = read_source(context, context.source);
   if (!encoded)
     return false;
   nx::string error;
@@ -64,10 +64,19 @@ inline constexpr nx::asset_contract::Format VIDEO_FORMATS[] = {
   return false;
 }
 
+[[nodiscard]] nx::json::value describe_video(const nx::string_view extension) {
+  return extension == ".nxvid" ? nxm::video::video_clip_schema()
+                               : nx::json::value();
+}
+
 } // namespace
 
 bool nx_assetc_register_video(CookerRegistry &registry, nx::string &error) {
-  return registry.add({"video", VIDEO_FORMATS, 1, cook_video, nullptr, {}},
+  return registry.add({.name = "video",
+                       .formats = VIDEO_FORMATS,
+                       .version = 1,
+                       .cook = cook_video,
+                       .describe = describe_video},
                       error);
 }
 

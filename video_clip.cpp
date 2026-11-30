@@ -70,6 +70,33 @@ bool parse_video_clip(const nx::string_view text, VideoClip &out,
   }
 }
 
+nx::json::value video_clip_schema() {
+  using nx::json::value;
+  const auto field = [](const nx::string_view key, const nx::string_view kind,
+                        value fallback) {
+    value out = value::make_object();
+    out.insert("name", value(key));
+    out.insert("key", value(key));
+    out.insert("kind", value(kind));
+    out.insert("default", std::move(fallback));
+    return out;
+  };
+  const VideoClip defaults;
+  value source = field("source", "path", value(defaults.source.view()));
+  source.insert("asset", value("video"));
+  value fields = value::make_array();
+  fields.push_back(std::move(source));
+  fields.push_back(field("loop", "boolean", value(defaults.loop)));
+  value clip = value::make_object();
+  clip.insert("name", value("nxm::video::VideoClip"));
+  clip.insert("kind", value("aggregate"));
+  clip.insert("fields", std::move(fields));
+  value out = value::make_object();
+  out.insert("version", value(nx::cast<u64>(VIDEO_ASSET_VERSION)));
+  out.insert("document", std::move(clip));
+  return out;
+}
+
 bool load_video_clip(const nx::string_view path, VideoClip &out) {
   try {
     const nx::string cooked_path = cooked_video_path(path);
