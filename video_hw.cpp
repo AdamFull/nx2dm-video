@@ -120,6 +120,7 @@ u32 HwVideoSource::height() const noexcept {
 f64 HwVideoSource::frame_rate() const noexcept {
   return m->demux != nullptr ? m->demux->frame_rate() : 0.0;
 }
+f64 HwVideoSource::duration() const noexcept { return m->loop_duration; }
 f64 HwVideoSource::position() const noexcept { return m->current_pts; }
 bool HwVideoSource::finished() const noexcept { return m->finished; }
 
@@ -202,6 +203,7 @@ bool HwVideoSource::valid() const noexcept { return false; }
 u32 HwVideoSource::width() const noexcept { return 0; }
 u32 HwVideoSource::height() const noexcept { return 0; }
 f64 HwVideoSource::frame_rate() const noexcept { return 0.0; }
+f64 HwVideoSource::duration() const noexcept { return 0.0; }
 bool HwVideoSource::seek(f64, bool) { return false; }
 f64 HwVideoSource::position() const noexcept { return 0.0; }
 bool HwVideoSource::finished() const noexcept { return true; }

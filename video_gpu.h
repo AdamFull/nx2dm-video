@@ -35,6 +35,8 @@ public:
   [[nodiscard]] virtual u32 width() const noexcept = 0;
   [[nodiscard]] virtual u32 height() const noexcept = 0;
   [[nodiscard]] virtual f64 frame_rate() const noexcept = 0;
+  /// Seconds the clip lasts; 0 when its container does not say.
+  [[nodiscard]] virtual f64 duration() const noexcept = 0;
 
   [[nodiscard]] virtual bool seek(f64 target_seconds, bool looping) = 0;
 

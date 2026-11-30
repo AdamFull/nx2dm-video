@@ -72,3 +72,23 @@ nxtest_discover_tests(nx_video_scripting_tests LABELS video)
 target_compile_definitions(nx_video_scripting_tests PRIVATE
         NX_MODULE_SERVICES_MANIFEST="${CMAKE_CURRENT_SOURCE_DIR}/../script-services.json")
 target_link_libraries(nx_video_scripting_tests PRIVATE nx::script_luau)
+
+add_executable(nx_video_module_tests test_video_module.cpp)
+target_link_libraries(nx_video_module_tests
+        PRIVATE nx::test nx::foundation nx::engine nx_module_video
+        nx::compile_options)
+# Like every engine-and-modules test image, it exceeds an incremental-linker
+# edge on MSVC that leaves the import table zeroed.
+target_link_options(nx_video_module_tests PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/INCREMENTAL:NO>)
+target_compile_definitions(nx_video_module_tests PRIVATE
+        NX_TEST_RUNTIME_DIR="${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+        NX_TEST_SHADER_DIR="${NX_TEST_SHADERS}"
+        NX_VIDEO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+foreach (_video_shaders nx_rendering_shaders nx_module_video_shaders)
+    if (TARGET ${_video_shaders})
+        add_dependencies(nx_video_module_tests ${_video_shaders})
+    endif ()
+endforeach ()
+set_target_properties(nx_video_module_tests PROPERTIES FOLDER "tests")
+nxtest_discover_tests(nx_video_module_tests LABELS video)

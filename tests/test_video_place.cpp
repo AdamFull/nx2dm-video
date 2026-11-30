@@ -6,6 +6,7 @@
 
 #include <cmath>
 
+using nxm::video::view_box_to_ndc;
 using nxm::video::world_box_to_ndc;
 
 namespace {
@@ -45,6 +46,22 @@ TEST_CASE("place: y keeps its sign so the clip is not flipped or offset") {
       world_box_to_ndc({-1.f, 1.f, 1.f, 5.f}, {0.f, 0.f}, 5.f, 1.f);
   CHECK(above.y > 0.f);
   CHECK(above.w > 0.f);
+}
+
+TEST_CASE("place: a layer camera's view-projection places a box as its eye "
+          "and height do") {
+  const float2 eye{3.f, -2.f};
+  const f32 half_h = 4.f;
+  const f32 aspect = 1.5f;
+  const f32 half_w = half_h * aspect;
+  float4x4 view_proj = float4x4::identity();
+  view_proj.columns[0][0] = 1.f / half_w;
+  view_proj.columns[1][1] = 1.f / half_h;
+  view_proj.columns[3][0] = -eye.x / half_w;
+  view_proj.columns[3][1] = -eye.y / half_h;
+  const float4 box{-1.f, -3.f, 5.f, 1.f};
+  CHECK(near4(view_box_to_ndc(box, view_proj),
+              world_box_to_ndc(box, eye, half_h, aspect)));
 }
 
 TEST_CASE("place: a degenerate camera collapses rather than dividing by zero") {

@@ -35,6 +35,7 @@ public:
     m_width = source->width();
     m_height = source->height();
     m_fps = source->frame_rate();
+    m_duration = source->duration();
     m_playback = nx::make_shared<PacedPlayback>();
     m_playback->reset(std::move(source), true);
     return true;
@@ -46,6 +47,7 @@ public:
   [[nodiscard]] u32 width() const noexcept override { return m_width; }
   [[nodiscard]] u32 height() const noexcept override { return m_height; }
   [[nodiscard]] f64 frame_rate() const noexcept override { return m_fps; }
+  [[nodiscard]] f64 duration() const noexcept override { return m_duration; }
   [[nodiscard]] bool seek(const f64 target_seconds,
                           const bool looping) override {
     if (!std::isfinite(target_seconds))
@@ -206,6 +208,7 @@ private:
   u32 m_tex_width = 0;
   u32 m_tex_height = 0;
   f64 m_fps = 30.0;
+  f64 m_duration = 0.0;
   f64 m_position = 0.0;
   f64 m_uploaded_pts = -1.0;
   bool m_finished = false;

@@ -1,5 +1,6 @@
 
 #include "core/foundation/math/names.h"
+#include "video/video_asset_preview.h"
 #include "video/video_audio.h"
 #include "video/video_clip.h"
 #include "video/video_component.h"
@@ -16,6 +17,7 @@
 #include "app/rendering/gpu_pipelines.h"
 #include "audio/mixer.h"
 #include "audio/stream.h"
+#include "rendering/render2d/frame_packet.h"
 #include "scene/components.h"
 #include "scene/sampler.h"
 #include "scene/scene_json.h"
@@ -25,6 +27,7 @@
 #include "core/foundation/core/foundation.h"
 #include "core/foundation/core/hash.h"
 #include "core/foundation/diagnostics/log.h"
+#include "core/foundation/strings/format.h"
 #include "core/foundation/threading/thread_pool.h"
 #include "core/foundation/vfs/async_io.h"
 #include "core/foundation/vfs/vfs.h"
@@ -85,7 +88,20 @@ struct ResolvedClip {
   return stamp.combine(file_stamp(selected_source.view())).value();
 }
 
+/// What the render job learns of a decoder's clip, for the frame to read.
+struct ClipState {
+  std::atomic<bool> finished{false};
+  std::atomic<u32> width{0};
+  std::atomic<u32> height{0};
+  std::atomic<f64> duration{0.0};
+  /// The generation drawing, and the newest that did not open; 0 for none.
+  std::atomic<u64> shown{0};
+  std::atomic<u64> failed{0};
+};
+
 struct VideoItem {
+  /// The player's scene (Scene::runtime_id) and node.
+  u32 scene = 0;
   nxe::scene::Entity owner{};
   float4 rect{-1.f, -1.f, 1.f, 1.f};
   bool world_space = false;
@@ -95,7 +111,9 @@ struct VideoItem {
   bool looping = false;
   nx::string clip;
   u64 generation = 0;
-  nx::shared_ptr<std::atomic<bool>> finished;
+  /// Counts the player's seeks, so the source seeks once for each.
+  u64 seeks = 0;
+  nx::shared_ptr<ClipState> state;
 };
 
 struct VideoChannel {
@@ -113,6 +131,7 @@ struct Active {
 /// against, and reads end-of-stream back through the atomic the render thread
 /// writes.
 struct Decoder {
+  u32 scene = 0;
   nxe::scene::Entity owner{};
   nx::unique_ptr<nxe::audio::AudioStream> audio;
   /// The audio track being opened and primed off the frame; the clock holds
@@ -122,18 +141,19 @@ struct Decoder {
   u64 last_dsp = 0;
   bool audio_started = false;
   bool paused = false;
-  bool touched = false;
   bool initialized = false;
   f64 clock = 0.0;
   nx::string source;
   nx::string player_clip;
+  /// Why the player's descriptor did not load; empty when it did.
+  nx::string error;
   bool player_looping = true;
   bool loop = true;
   u64 source_stamp = 0;
   u64 checked_epoch = 0;
   u64 generation = 1;
-  nx::shared_ptr<std::atomic<bool>> finished =
-      nx::make_shared<std::atomic<bool>>(false);
+  u64 seeks = 0;
+  nx::shared_ptr<ClipState> state = nx::make_shared<ClipState>();
 };
 
 struct DyingStream {
@@ -142,15 +162,20 @@ struct DyingStream {
 };
 
 struct Source {
+  u32 scene = 0;
   nxe::scene::Entity owner{};
+  /// What draws: the newest generation that opened, kept while a newer one
+  /// opens and when it does not.
   GpuSourcePtr source;
   /// The clip being read and demuxed off the render job.
   nx::future<OpenedVideo> opening;
   nx::string clip;
+  /// The generation drawing, and the newest asked for.
   u64 generation = 0;
-  bool opened = false;
-  bool failed = false;
-  bool touched = false;
+  u64 wanted = 0;
+  u64 seeks = 0;
+  /// The last frame that drew it.
+  u64 drawn = 0;
 };
 
 class VideoModule final : public nxe::Module {
@@ -169,10 +194,13 @@ public:
 #endif
 
   bool on_register(nxe::ModuleContext &ctx) override {
-    ctx.scene().registry().register_component<VideoPlayer>({.name = COMPONENT});
-    ctx.scene().formats().add(
-        nxe::scene::described<VideoPlayer>("video", "video_players"));
+    register_in(ctx.scene());
     return true;
+  }
+
+  void on_scene_created(nxe::ModuleContext &,
+                        nxe::scene::Scene &scene) override {
+    register_in(scene);
   }
 
   void on_expose_scripts(nxe::script::Host &host,
@@ -205,6 +233,16 @@ public:
         .declare<VideoPlayer, const nxe::scene::Camera2D,
                  const nxe::scene::WorldTransform2D>(PRESENT_SYSTEM);
     ctx.schedule().declare_exclusive(PRESENT_SYSTEM, "audio.mixer");
+    // Other scenes, an editor's previews among them, play here as the
+    // primary one does in its present system.
+    ctx.add_scene_update(nxe::SceneUpdateFn(
+        [this, &ctx](nxe::scene::Scene &scene, const f32 dt) {
+          advance(ctx, scene, nx::cast<f64>(dt));
+        }));
+    ctx.add_layer_extract(nxe::LayerExtractFn(
+        [this](nxe::scene::Scene &scene, nxe::r2d::FramePacket &layer) {
+          emit_layer(scene, layer);
+        }));
 
     const void *const pass_owner = ctx.passes().owner_of(DRAW_PASS);
     if (pass_owner != nullptr && pass_owner != this) {
@@ -229,6 +267,13 @@ public:
         ctx.has_pass_slot(MODULE_SLOT) ? MODULE_SLOT : WORLD_SLOT;
     if (!ctx.fill_pass_slot(slot, MINE, name()))
       nx::logw("video: nothing to fill; the frame has no '{}' slot", slot);
+    ctx.add_preview_passes(MINE);
+#if NX_WITH_EDITOR
+    ctx.add_asset_preview(asset_preview_kind(VideoStatusFn(
+        [this](const nxe::scene::Scene &scene, const nxe::scene::Entity e) {
+          return status(scene, e);
+        })));
+#endif
 
     m_attached = true;
     nx::logi("video: attached");
@@ -278,16 +323,19 @@ public:
   }
 
 private:
+  /// The primary scene's players, drawn through its active camera; every
+  /// scene's that has gone stop.
   void present(nxe::ModuleContext &ctx, const f64 dt) {
     nxe::r2d::FramePacket *const packet = ctx.frame_packet();
     if (packet == nullptr)
       return;
+    advance(ctx, ctx.scene(), dt);
+    reap_decoders(ctx);
+    sweep_dying(ctx);
+    sweep_dying_streams(ctx);
+
     VideoChannel &channel = packet->channel<VideoChannel>();
     channel.clear();
-
-    for (nx::unique_ptr<Decoder> &d : m_decoders)
-      d->touched = false;
-
     float2 cam_eye{0.f, 0.f};
     f32 cam_half_h = 1.f;
     if (const nxe::scene::Entity cam = ctx.scene().active_camera();
@@ -300,9 +348,76 @@ private:
       if (const auto *const w = reg.try_get<nxe::scene::WorldTransform2D>(cam))
         cam_eye = float2(w->world.columns[2][0], w->world.columns[2][1]);
     }
+    emit(ctx.scene(), channel, [&](VideoItem &item, const VideoPlayer &player) {
+      item.world_space = player.world_space;
+      if (player.world_space) {
+        item.rect = player.rect;
+        item.eye = cam_eye;
+        item.half_h = cam_half_h;
+      } else {
+        item.rect =
+            player.fullscreen ? float4{-1.f, -1.f, 1.f, 1.f} : player.rect;
+      }
+      return true;
+    });
+  }
 
+  /// @p scene's players in @p layer, a layer bound to it, through the
+  /// layer's camera.
+  void emit_layer(nxe::scene::Scene &scene, nxe::r2d::FramePacket &layer) {
+    VideoChannel &channel = layer.channel<VideoChannel>();
+    channel.clear();
+    const GpuCamera2D *const camera = layer.active_camera < layer.cameras.size()
+                                          ? &layer.cameras[layer.active_camera]
+                                          : nullptr;
+    emit(scene, channel, [camera](VideoItem &item, const VideoPlayer &player) {
+      if (player.world_space) {
+        if (camera == nullptr)
+          return false;
+        item.rect = view_box_to_ndc(player.rect, camera->view_proj);
+      } else {
+        item.rect =
+            player.fullscreen ? float4{-1.f, -1.f, 1.f, 1.f} : player.rect;
+      }
+      return true;
+    });
+  }
+
+  /// An item for each of @p scene's playing players, @p place saying where
+  /// it draws or that it does not.
+  template <typename Place>
+  void emit(nxe::scene::Scene &scene, VideoChannel &channel, Place &&place) {
+    const u32 id = scene.runtime_id();
+    scene.registry().view<VideoPlayer>().each(
+        [&](const nxe::scene::Entity entity, const VideoPlayer &player) {
+          if (!player.autoplay)
+            return;
+          const Decoder *const decoder = find_decoder(id, entity);
+          if (decoder == nullptr ||
+              (decoder->source.empty() && !decoder->error.empty()))
+            return;
+          VideoItem item;
+          item.scene = id;
+          item.owner = entity;
+          if (!place(item, player))
+            return;
+          item.pts = decoder->clock;
+          item.clip = decoder->source;
+          item.generation = decoder->generation;
+          item.seeks = decoder->seeks;
+          item.looping = decoder->loop;
+          item.state = decoder->state;
+          channel.items.push_back(std::move(item));
+        });
+  }
+
+  /// Brings @p scene's players forward by @p dt: their clips open, reload,
+  /// seek, pause and play their sound.
+  void advance(nxe::ModuleContext &ctx, nxe::scene::Scene &scene,
+               const f64 dt) {
+    const u32 id = scene.runtime_id();
     nx::small_vector<Active, 8> active;
-    ctx.scene().registry().view<VideoPlayer>().each(
+    scene.registry().view<VideoPlayer>().each(
         [&](const nxe::scene::Entity entity, VideoPlayer &player) {
           if (!player.autoplay) {
             player.finished = false;
@@ -313,10 +428,11 @@ private:
 
     for (const Active &a : active) {
       VideoPlayer &player = *a.player;
-      Decoder &decoder = decoder_for(a.entity);
+      Decoder &decoder = decoder_for(id, a.entity);
       if (!decoder.initialized) {
         decoder.initialized = true;
         const ResolvedClip resolved = resolve_clip(player);
+        decoder.error = descriptor_error(player, resolved);
         decoder.source = resolved.source;
         decoder.loop = resolved.loop;
         decoder.player_clip = player.clip;
@@ -337,6 +453,7 @@ private:
           decoder.audio_started = false;
         }
         const ResolvedClip resolved = resolve_clip(player);
+        decoder.error = descriptor_error(player, resolved);
         decoder.source = resolved.source;
         decoder.loop = resolved.loop;
         decoder.player_clip = player.clip;
@@ -347,7 +464,7 @@ private:
         decoder.checked_epoch = m_reload_epoch;
         ++decoder.generation;
         decoder.clock = 0.0;
-        decoder.finished->store(false, std::memory_order_relaxed);
+        decoder.state->finished.store(false, std::memory_order_relaxed);
         if (m_audio_enabled)
           start_audio(ctx, decoder);
       }
@@ -362,14 +479,16 @@ private:
             // Remember the rejected descriptor generation without disturbing
             // the decoder. A subsequent save changes the stamp and retries.
             decoder.source_stamp = probed;
+            decoder.error = descriptor_error(player, resolved);
           } else {
+            decoder.error.clear();
             decoder.source = resolved.source;
             decoder.loop = resolved.loop;
             player.looping = resolved.loop;
             decoder.player_looping = resolved.loop;
             decoder.source_stamp =
                 dependency_stamp(player.clip.view(), decoder.source.view());
-            decoder.finished->store(false, std::memory_order_relaxed);
+            decoder.state->finished.store(false, std::memory_order_relaxed);
             ++decoder.generation;
             if (has_audio(decoder))
               reseat_audio(ctx, decoder, decoder.clock);
@@ -384,13 +503,15 @@ private:
       if (player.looping != decoder.player_looping) {
         decoder.player_looping = player.looping;
         decoder.loop = player.looping;
-        decoder.finished->store(false, std::memory_order_relaxed);
+        decoder.state->finished.store(false, std::memory_order_relaxed);
         if (has_audio(decoder))
           reseat_audio(ctx, decoder, decoder.clock);
       }
 
       if (player.seek_to >= 0.0) {
         decoder.clock = player.seek_to;
+        ++decoder.seeks;
+        decoder.state->finished.store(false, std::memory_order_relaxed);
         if (has_audio(decoder))
           reseat_audio(ctx, decoder, player.seek_to);
         player.seek_to = -1.0;
@@ -417,30 +538,36 @@ private:
       // End-of-stream comes back through the atomic the render thread wrote
       // last tick - the one clean render->simulation signal the packet model
       // lacks.
-      player.finished = decoder.finished->load(std::memory_order_relaxed);
-
-      VideoItem item;
-      item.owner = a.entity;
-      item.world_space = player.world_space;
-      if (player.world_space) {
-        item.rect = player.rect;
-        item.eye = cam_eye;
-        item.half_h = cam_half_h;
-      } else {
-        item.rect =
-            player.fullscreen ? float4{-1.f, -1.f, 1.f, 1.f} : player.rect;
-      }
-      item.pts = decoder.clock;
-      item.clip = decoder.source;
-      item.generation = decoder.generation;
-      item.looping = decoder.loop;
-      item.finished = decoder.finished;
-      channel.items.push_back(std::move(item));
+      player.finished = decoder.state->finished.load(std::memory_order_relaxed);
     }
+  }
 
-    reap_decoders(ctx);
-    sweep_dying(ctx);
-    sweep_dying_streams(ctx);
+  [[nodiscard]] static nx::string descriptor_error(const VideoPlayer &player,
+                                                   const ResolvedClip &clip) {
+    if (clip.valid || !nx::string_view(player.clip).ends_with(".nxvid"))
+      return {};
+    return nx::format("the video descriptor '{}' did not load", player.clip);
+  }
+
+  /// What the render job has made of @p e's clip in @p scene.
+  [[nodiscard]] VideoStatus status(const nxe::scene::Scene &scene,
+                                   const nxe::scene::Entity e) const {
+    VideoStatus out;
+    const Decoder *const decoder = find_decoder(scene.runtime_id(), e);
+    if (decoder == nullptr)
+      return out;
+    const ClipState &state = *decoder->state;
+    if (!decoder->error.empty())
+      out.error = decoder->error;
+    else if (state.failed.load(std::memory_order_relaxed) ==
+             decoder->generation)
+      out.error = nx::format("'{}' did not open as a video", decoder->source);
+    if (state.shown.load(std::memory_order_relaxed) != 0) {
+      out.width = state.width.load(std::memory_order_relaxed);
+      out.height = state.height.load(std::memory_order_relaxed);
+      out.duration = state.duration.load(std::memory_order_relaxed);
+    }
+    return out;
   }
 
   [[nodiscard]] f64 advance_clock(nxe::ModuleContext &ctx, Decoder &decoder,
@@ -459,16 +586,16 @@ private:
 
   void record(nxe::ModuleContext &ctx, nxe::rg::RenderGraph &graph,
               nxe::RenderContext &context) {
-    for (nx::unique_ptr<Source> &s : m_sources)
-      s->touched = false;
-
-    const VideoChannel *const channel =
-        context.packet != nullptr ? context.packet->find_channel<VideoChannel>()
-                                  : nullptr;
-    if (channel == nullptr || channel->items.empty()) {
-      reap_sources();
+    if (context.packet == nullptr)
       return;
-    }
+    // Each window, and each layer in one, records its own packet: a source
+    // goes once a whole frame has passed without drawing it.
+    const u64 frame = context.packet->frame_index;
+    reap_sources(frame);
+    const VideoChannel *const channel =
+        context.packet->find_channel<VideoChannel>();
+    if (channel == nullptr || channel->items.empty())
+      return;
 
     gfx::device &device = ctx.device();
 
@@ -485,58 +612,44 @@ private:
               ? world_box_to_ndc(item.rect, item.eye, item.half_h, aspect)
               : item.rect;
 
-      Source &clip = source_for(item.owner);
-      if (clip.clip != item.clip || clip.generation != item.generation) {
+      Source &clip = source_for(item.scene, item.owner, frame);
+      if (clip.clip != item.clip) {
         clip.source.reset();
         clip.opening = {};
         clip.clip = item.clip;
-        clip.generation = item.generation;
-        clip.opened = false;
-        clip.failed = false;
+        clip.generation = 0;
+        clip.wanted = 0;
       }
-      if (!clip.opened) {
-        clip.opened = true;
+      if (clip.wanted != item.generation) {
+        clip.wanted = item.generation;
+        clip.opening = {};
         start_open(ctx, clip, hw_decode_available(device));
       }
-      if (clip.opening.valid()) {
-        if (!clip.opening.ready())
-          continue;
-        OpenedVideo opened =
-            clip.opening.failed() ? OpenedVideo{} : clip.opening.get();
-        clip.opening = {};
-        const bool hardware = opened.vp9 != nullptr;
-        clip.source =
-            create_video_source(device, std::move(opened), &ctx.threads());
-        if (clip.source == nullptr && hardware) {
-          // The hardware decoder would not take it: the CPU one may.
-          start_open(ctx, clip, false);
-          continue;
-        }
-        clip.failed = clip.source == nullptr;
-        if (clip.source != nullptr && item.pts > 0.0)
-          (void)clip.source->seek(item.pts, item.looping);
-      }
+      if (clip.opening.valid() && clip.opening.ready())
+        take_opened(ctx, device, clip, item);
       if (clip.source == nullptr)
         continue;
+      if (clip.seeks != item.seeks) {
+        clip.seeks = item.seeks;
+        (void)clip.source->seek(item.pts, item.looping);
+      }
 
-      const GpuFrame frame = clip.source->frame_at(item.pts, item.looping);
-      if (item.finished)
-        item.finished->store(clip.source->finished(),
-                             std::memory_order_relaxed);
-      if (!frame.valid())
+      const GpuFrame picture = clip.source->frame_at(item.pts, item.looping);
+      if (item.state != nullptr)
+        item.state->finished.store(clip.source->finished(),
+                                   std::memory_order_relaxed);
+      if (!picture.valid())
         continue;
 
       VideoDraw draw;
       draw.rect = rect;
-      draw.uv_scale = frame.uv_scale;
-      draw.luma = frame.luma;
-      draw.chroma = frame.chroma;
+      draw.uv_scale = picture.uv_scale;
+      draw.luma = picture.luma;
+      draw.chroma = picture.chroma;
       draw.sampler_index = m_sampler;
-      draw.colour = frame.colour;
+      draw.colour = picture.colour;
       draws.push_back(draw);
     }
-
-    reap_sources();
 
     const nxe::rg::TextureId target = context.target(nxe::TARGET_SCENE_COLOR);
     const nxe::PipelineLoadRequest request = m_pipelines.request(
@@ -551,6 +664,41 @@ private:
         });
     m_renderer.draw(device, graph, target, ctx.loaded_pipeline(request),
                     std::span<const VideoDraw>(draws.data(), draws.size()));
+  }
+
+  /// Makes the GPU half of what @p clip finished opening. It draws from then
+  /// on, at @p item's place; when it does not open, the generation before
+  /// keeps drawing.
+  void take_opened(nxe::ModuleContext &ctx, gfx::device &device, Source &clip,
+                   const VideoItem &item) {
+    OpenedVideo opened =
+        clip.opening.failed() ? OpenedVideo{} : clip.opening.get();
+    clip.opening = {};
+    const bool hardware = opened.vp9 != nullptr;
+    GpuSourcePtr made =
+        create_video_source(device, std::move(opened), &ctx.threads());
+    if (made == nullptr && hardware) {
+      // The hardware decoder would not take it: the CPU one may.
+      start_open(ctx, clip, false);
+      return;
+    }
+    if (made == nullptr) {
+      if (item.state != nullptr)
+        item.state->failed.store(clip.wanted, std::memory_order_relaxed);
+      return;
+    }
+    if (item.pts > 0.0)
+      (void)made->seek(item.pts, item.looping);
+    clip.source = std::move(made);
+    clip.generation = clip.wanted;
+    clip.seeks = item.seeks;
+    if (item.state != nullptr) {
+      ClipState &state = *item.state;
+      state.width.store(clip.source->width(), std::memory_order_relaxed);
+      state.height.store(clip.source->height(), std::memory_order_relaxed);
+      state.duration.store(clip.source->duration(), std::memory_order_relaxed);
+      state.shown.store(clip.generation, std::memory_order_relaxed);
+    }
   }
 
   /// Reads and demuxes @p clip's file on the I/O service's blocking threads,
@@ -572,33 +720,43 @@ private:
                   });
   }
 
-  [[nodiscard]] Decoder &decoder_for(const nxe::scene::Entity entity) {
+  [[nodiscard]] const Decoder *
+  find_decoder(const u32 scene, const nxe::scene::Entity entity) const {
+    for (const nx::unique_ptr<Decoder> &d : m_decoders)
+      if (d->scene == scene && d->owner == entity)
+        return d.get();
+    return nullptr;
+  }
+
+  [[nodiscard]] Decoder &decoder_for(const u32 scene,
+                                     const nxe::scene::Entity entity) {
     for (nx::unique_ptr<Decoder> &d : m_decoders)
-      if (d->owner == entity) {
-        d->touched = true;
+      if (d->scene == scene && d->owner == entity)
         return *d;
-      }
     m_decoders.push_back(nx::make_unique<Decoder>());
+    m_decoders.back()->scene = scene;
     m_decoders.back()->owner = entity;
-    m_decoders.back()->touched = true;
     return *m_decoders.back();
   }
 
-  [[nodiscard]] Source &source_for(const nxe::scene::Entity entity) {
+  [[nodiscard]] Source &source_for(const u32 scene,
+                                   const nxe::scene::Entity entity,
+                                   const u64 frame) {
     for (nx::unique_ptr<Source> &s : m_sources)
-      if (s->owner == entity) {
-        s->touched = true;
+      if (s->scene == scene && s->owner == entity) {
+        s->drawn = frame;
         return *s;
       }
     m_sources.push_back(nx::make_unique<Source>());
+    m_sources.back()->scene = scene;
     m_sources.back()->owner = entity;
-    m_sources.back()->touched = true;
+    m_sources.back()->drawn = frame;
     return *m_sources.back();
   }
 
-  void reap_sources() {
+  void reap_sources(const u64 frame) {
     for (usize i = m_sources.size(); i-- > 0;)
-      if (!m_sources[i]->touched) {
+      if (m_sources[i]->drawn + 1 < frame) {
         if (i != m_sources.size() - 1)
           m_sources[i] = std::move(m_sources.back());
         m_sources.pop_back();
@@ -656,9 +814,34 @@ private:
     start_audio(ctx, decoder, seek_seconds);
   }
 
+  /// Whether @p decoder's player is still in one of @p scenes and plays.
+  [[nodiscard]] static bool
+  playing(const std::span<nxe::scene::Scene *const> scenes,
+          const Decoder &decoder) {
+    for (nxe::scene::Scene *const scene : scenes)
+      if (scene->runtime_id() == decoder.scene) {
+        if (!scene->alive(decoder.owner))
+          return false;
+        const VideoPlayer *const player =
+            scene->registry().try_get<VideoPlayer>(decoder.owner);
+        return player != nullptr && player->autoplay;
+      }
+    return false;
+  }
+
+  static void register_in(nxe::scene::Scene &scene) {
+    scene.registry().register_component<VideoPlayer>({.name = COMPONENT});
+    scene.formats().add(
+        nxe::scene::described<VideoPlayer>("video", "video_players"));
+  }
+
+  /// Stops the decoders whose player, node or scene has gone.
   void reap_decoders(nxe::ModuleContext &ctx) {
+    nx::small_vector<nxe::scene::Scene *, 8> scenes;
+    ctx.for_each_scene(
+        [&scenes](nxe::scene::Scene &scene) { scenes.push_back(&scene); });
     for (usize i = m_decoders.size(); i-- > 0;) {
-      if (m_decoders[i]->touched)
+      if (playing({scenes.data(), scenes.size()}, *m_decoders[i]))
         continue;
       if (m_decoders[i]->audio_started && ctx.mixer().valid()) {
         ctx.mixer().stop(m_decoders[i]->voice);
