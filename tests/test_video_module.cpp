@@ -1,4 +1,5 @@
 #include "framework/nxtest.h"
+#include "rendering/owned_device.h"
 
 #include "engine/stub_platform.h"
 
@@ -212,7 +213,7 @@ TEST_CASE("video: an asset preview kind loads until the picture's size is "
 TEST_CASE("video: an asset preview of a clip plays, pauses and seeks") {
   Harness h;
   if (!h.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
   REQUIRE(h.fixture.valid());
   AssetPreviews &previews = h.engine->asset_previews();
   REQUIRE(previews.claim(CLIP) != nullptr);
@@ -270,7 +271,7 @@ TEST_CASE("video: an asset preview of a clip plays, pauses and seeks") {
 TEST_CASE("video: an asset preview that does not open fails and says why") {
   Harness h;
   if (!h.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
   REQUIRE(h.fixture.valid());
   AssetPreviews &previews = h.engine->asset_previews();
   for (const nx::string_view path :
@@ -290,7 +291,7 @@ TEST_CASE("video: an asset preview that does not open fails and says why") {
 TEST_CASE("video: an asset preview draws its clip's picture") {
   Harness h;
   if (!h.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
   REQUIRE(h.fixture.valid());
   AssetPreviews &previews = h.engine->asset_previews();
   const rt::WindowId window =
@@ -315,7 +316,7 @@ TEST_CASE("video: a window layer bound to a scene other than the game's "
           "presents its players") {
   Harness h;
   if (!h.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
   REQUIRE(h.fixture.valid());
   const scene::SceneId id = h.engine->create_preview_scene();
   scene::Scene &other = *h.engine->scene(id);

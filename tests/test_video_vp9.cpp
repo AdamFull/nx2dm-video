@@ -340,7 +340,7 @@ TEST_CASE("vp9 planes: showing frames while another thread submits frames "
           "draws no validation report") {
   TestDevice fixture;
   if (!fixture.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
   if (!gfx::native(fixture.device, nx::gfx::video::video_decode_client())
            .valid())
     SKIP("no hardware video-decode queue");
@@ -407,7 +407,7 @@ TEST_CASE("vp9 planes: while frames run, every picture is shown, and the "
           "planes frames sampled are reused") {
   TestDevice fixture;
   if (!fixture.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
   if (!gfx::native(fixture.device, nx::gfx::video::video_decode_client())
            .valid())
     SKIP("no hardware video-decode queue");
@@ -454,7 +454,7 @@ TEST_CASE("vp9 planes: with no frame to retire them the planes run out, the "
           "last picture stays, and the decoder may go before they come back") {
   TestDevice fixture;
   if (!fixture.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
   if (!gfx::native(fixture.device, nx::gfx::video::video_decode_client())
            .valid())
     SKIP("no hardware video-decode queue");
@@ -515,7 +515,7 @@ TEST_CASE("vp9 planes: with no frame to retire them the planes run out, the "
 TEST_CASE("vp9 planes: the resolved luma and chroma match libvpx") {
   TestDevice fixture;
   if (!fixture.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
   if (!gfx::native(fixture.device, nx::gfx::video::video_decode_client())
            .valid())
     SKIP("no hardware video-decode queue");
@@ -597,7 +597,7 @@ TEST_CASE("vp9 planes: the resolved luma and chroma match libvpx") {
 TEST_CASE("hw source: a webm clip decodes and paces on the hardware path") {
   TestDevice fixture;
   if (!fixture.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
   if (!nxm::video::hw_decode_available(fixture.device))
     SKIP("no hardware video-decode queue");
 
@@ -684,7 +684,7 @@ TEST_CASE("hw source: a webm clip decodes and paces on the hardware path") {
 TEST_CASE("gpu source: the factory drives the CPU backend behind one interface") {
   TestDevice fixture;
   if (!fixture.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
 
   REQUIRE(nx::vfs::initialize());
   struct Unmount {
@@ -732,7 +732,7 @@ TEST_CASE("gpu source: a CPU clip decodes on the workers and shows each "
           "frame a call later") {
   TestDevice fixture;
   if (!fixture.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
 
   REQUIRE(nx::vfs::initialize());
   struct Unmount {

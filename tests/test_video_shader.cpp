@@ -188,7 +188,7 @@ draw(gfx::device &device, gfx::shader_handle shader, gfx::texture_handle luma,
 TEST_CASE("video shader: a grey frame converts to grey (BT.709)") {
   TestDevice fixture;
   if (!fixture.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
   gfx::device &device = fixture.device;
 
   const gfx::shader_handle shader = load_video(device);
@@ -231,7 +231,7 @@ TEST_CASE("video shader: a grey frame converts to grey (BT.709)") {
 TEST_CASE("video shader: the colour matrix and range change the result") {
   TestDevice fixture;
   if (!fixture.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
   gfx::device &device = fixture.device;
 
   const gfx::shader_handle shader = load_video(device);
@@ -281,7 +281,7 @@ TEST_CASE("video shader: the colour matrix and range change the result") {
 TEST_CASE("video shader: the chroma channels convert, right way up") {
   TestDevice fixture;
   if (!fixture.ready)
-    SKIP("no usable RHI device");
+    SKIP_NO_DEVICE();
   gfx::device &device = fixture.device;
 
   const gfx::shader_handle shader = load_video(device);
