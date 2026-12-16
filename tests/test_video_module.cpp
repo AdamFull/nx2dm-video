@@ -4,6 +4,9 @@
 #include "engine/stub_platform.h"
 
 #include "app/engine.h"
+#if NX_WITH_EDITOR
+#include "app/debug/editor_host.h"
+#endif
 #include "app/module_system/module.h"
 #include "core/foundation/platform/filesystem.h"
 #include "core/foundation/threading/thread.h"
@@ -115,7 +118,7 @@ settled(Harness &h, const rt::WindowId window) {
   std::optional<AssetPreviews::Description> seen;
   for (u32 frame = 0; frame < 3000; ++frame) {
     h.tick();
-    seen = h.engine->asset_previews().describe(window);
+    seen = h.engine->editor().asset_previews().describe(window);
     if (!seen.has_value() ||
         seen->state.status != AssetPreviewState::Status::Loading)
       return seen;
@@ -128,7 +131,7 @@ settled(Harness &h, const rt::WindowId window) {
   for (u32 frame = 0; frame < frames; ++frame)
     h.tick();
   const std::optional<AssetPreviews::Description> seen =
-      h.engine->asset_previews().describe(window);
+      h.engine->editor().asset_previews().describe(window);
   REQUIRE(seen.has_value());
   return seen->state.time;
 }
@@ -215,7 +218,7 @@ TEST_CASE("video: an asset preview of a clip plays, pauses and seeks") {
   if (!h.ready)
     SKIP_NO_DEVICE();
   REQUIRE(h.fixture.valid());
-  AssetPreviews &previews = h.engine->asset_previews();
+  AssetPreviews &previews = h.engine->editor().asset_previews();
   REQUIRE(previews.claim(CLIP) != nullptr);
   REQUIRE(previews.claim(DESCRIPTOR) != nullptr);
 
@@ -273,7 +276,7 @@ TEST_CASE("video: an asset preview that does not open fails and says why") {
   if (!h.ready)
     SKIP_NO_DEVICE();
   REQUIRE(h.fixture.valid());
-  AssetPreviews &previews = h.engine->asset_previews();
+  AssetPreviews &previews = h.engine->editor().asset_previews();
   for (const nx::string_view path :
        {nx::string_view("/missing.nxvid"), nx::string_view("/missing.webm")}) {
     const rt::WindowId window =
@@ -293,7 +296,7 @@ TEST_CASE("video: an asset preview draws its clip's picture") {
   if (!h.ready)
     SKIP_NO_DEVICE();
   REQUIRE(h.fixture.valid());
-  AssetPreviews &previews = h.engine->asset_previews();
+  AssetPreviews &previews = h.engine->editor().asset_previews();
   const rt::WindowId window =
       previews.open({.path = nx::string(CLIP), .size = {64.f, 64.f}});
   REQUIRE(window.valid());
