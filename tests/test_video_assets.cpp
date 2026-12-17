@@ -11,6 +11,7 @@
 #include "core/foundation/vfs/vfs.h"
 
 #include <span>
+#include <utility>
 
 namespace {
 
@@ -103,8 +104,10 @@ TEST_CASE("video assets: clip containers round-trip and reject corruption") {
 TEST_CASE(
     "video assets: supported WebM variants validate and wrap losslessly") {
   constexpr const char *fixtures[] = {
-      "test.webm",     "test_audio.webm",      "test_vorbis.webm",
-      "test_av1.webm", "test_bt601_full.webm",
+      "test.webm",
+      "test_audio.webm",
+      "test_av1.webm",
+      "test_bt601_full.webm",
   };
   for (const char *const name : fixtures) {
     const nx::blob<u8> source = fixture(name);
@@ -134,6 +137,23 @@ TEST_CASE(
   CHECK_FALSE(
       nxm::video::validate_webm({truncated.data(), truncated.size()}, error));
   CHECK_FALSE(error.empty());
+}
+
+TEST_CASE("video assets: a WebM the decoders cannot play does not validate") {
+  constexpr std::pair<const char *, const char *> refused[] = {
+      {"test_vorbis.webm", "no video track"},
+      {"test_two_video.webm", "more than one video track"},
+      {"test_vp9_10bit.webm", "not profile 0"},
+      {"test_av1_444.webm", "not 8-bit 4:2:0"},
+  };
+  for (const auto &[name, reason] : refused) {
+    const nx::blob<u8> source = fixture(name);
+    REQUIRE_FALSE(source.empty());
+    nx::string error;
+    CHECK_FALSE(
+        nxm::video::validate_webm({source.data(), source.size()}, error));
+    CHECK(nx::string_view(error).find(reason) != nx::string_view::npos);
+  }
 }
 
 TEST_CASE(

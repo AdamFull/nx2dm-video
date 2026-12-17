@@ -20,6 +20,29 @@ namespace {
                               std::strcmp(codec, "V_AV1") == 0);
 }
 
+[[nodiscard]] bool is_vp9(const char *const codec) noexcept {
+  return codec != nullptr && std::strcmp(codec, "V_VP9") == 0;
+}
+
+// The decoders take 8-bit 4:2:0 alone: AV1's av1C says so of a track.
+[[nodiscard]] bool av1_config_decodes(const u8 *const config,
+                                      const usize size) noexcept {
+  if (config == nullptr || size < 4 || config[0] != 0x81)
+    return false;
+  const u8 format = config[2];
+  const bool high_bitdepth = (format & 0x40) != 0;
+  const bool monochrome = (format & 0x10) != 0;
+  const bool subsampled = (format & 0x0C) == 0x0C;
+  return !high_bitdepth && !monochrome && subsampled;
+}
+
+// VP9 profile 0, from a frame's first byte, is 8-bit 4:2:0 and nothing else.
+[[nodiscard]] bool vp9_frame_decodes(const u8 first) noexcept {
+  const u32 marker = first >> 6;
+  const u32 profile = ((first >> 5) & 1u) | (((first >> 4) & 1u) << 1);
+  return marker == 2 && profile == 0;
+}
+
 [[nodiscard]] bool supported_audio_codec(const char *const codec) noexcept {
   return codec != nullptr && (std::strcmp(codec, "A_OPUS") == 0 ||
                               std::strcmp(codec, "A_VORBIS") == 0);
@@ -123,6 +146,8 @@ bool validate_webm(const std::span<const u8> bytes,
       return fail(error, "the WebM document has no tracks");
 
     nx::vector<long long> relevant_tracks;
+    long long video_track = 0;
+    bool vp9 = false;
     relevant_tracks.reserve(tracks->GetTracksCount());
     for (unsigned long i = 0; i < tracks->GetTracksCount(); ++i) {
       const mkvparser::Track *const track = tracks->GetTrackByIndex(i);
@@ -137,6 +162,14 @@ bool validate_webm(const std::span<const u8> bytes,
       if (track->GetType() == mkvparser::Track::kVideo) {
         if (!supported_video_codec(track->GetCodecId()))
           return fail(error, "the WebM video codec is not VP9 or AV1");
+        if (video_track != 0)
+          return fail(error, "the WebM document has more than one video track");
+        vp9 = is_vp9(track->GetCodecId());
+        size_t config_size = 0;
+        const u8 *const config = track->GetCodecPrivate(config_size);
+        if (!vp9 && !av1_config_decodes(config, config_size))
+          return fail(error,
+                      "the WebM AV1 track is not 8-bit 4:2:0, or does not say");
         const auto *const video =
             static_cast<const mkvparser::VideoTrack *>(track);
         const long long width = video->GetWidth();
@@ -148,6 +181,7 @@ bool validate_webm(const std::span<const u8> bytes,
         const f64 frame_rate = video->GetFrameRate();
         if (std::isfinite(frame_rate) && frame_rate > MAX_VIDEO_FRAME_RATE)
           return fail(error, "the WebM frame rate exceeds the runtime limit");
+        video_track = track->GetNumber();
         relevant_tracks.push_back(track->GetNumber());
       } else if (track->GetType() == mkvparser::Track::kAudio) {
         if (!supported_audio_codec(track->GetCodecId()))
@@ -162,8 +196,8 @@ bool validate_webm(const std::span<const u8> bytes,
         relevant_tracks.push_back(track->GetNumber());
       }
     }
-    if (relevant_tracks.empty())
-      return fail(error, "the WebM document has no supported media track");
+    if (video_track == 0)
+      return fail(error, "the WebM document has no video track");
 
     nx::vector<u8> scratch;
     bool found_media_packet = false;
@@ -188,6 +222,10 @@ bool validate_webm(const std::span<const u8> bytes,
             scratch.resize(nx::cast<usize>(frame.len));
             if (frame.Read(&reader, scratch.data()) < 0)
               return fail(error, "a WebM packet is truncated");
+            if (vp9 && block->GetTrackNumber() == video_track &&
+                !vp9_frame_decodes(scratch[0]))
+              return fail(error, "the WebM VP9 stream is not profile 0 "
+                                 "(8-bit 4:2:0)");
           }
         }
 
