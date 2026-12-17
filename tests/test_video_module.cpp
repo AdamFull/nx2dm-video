@@ -321,8 +321,8 @@ TEST_CASE("video: a window layer bound to a scene other than the game's "
   if (!h.ready)
     SKIP_NO_DEVICE();
   REQUIRE(h.fixture.valid());
-  const scene::SceneId id = h.engine->create_preview_scene();
-  scene::Scene &other = *h.engine->scene(id);
+  const scene::SceneId id = h.engine->scenes().create_preview();
+  scene::Scene &other = *h.engine->scenes().find(id);
   const scene::Entity e = other.create_node("clip");
   VideoPlayer &player = other.registry().emplace<VideoPlayer>(e);
   player.clip = nx::string(CLIP);
