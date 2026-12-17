@@ -331,9 +331,9 @@ TEST_CASE("video: a window layer bound to a scene other than the game's "
   player.rect = {-1.f, -1.f, 1.f, 1.f};
 
   const rt::WindowId window =
-      h.engine->open_window({.title = "clip", .width = 64, .height = 64});
+      h.engine->windows().open({.title = "clip", .width = 64, .height = 64});
   REQUIRE(window.valid());
-  REQUIRE(h.engine->set_window_frame(window, WindowFrame::Preview));
+  REQUIRE(h.engine->windows().set_frame(window, WindowFrame::Preview));
   REQUIRE(h.engine->bind_layer_view(window, PREVIEW_LAYER, id,
                                     {.eye = {0.f, 0.f}, .ortho_height = 2.f}));
   usize seen = 0;
@@ -345,6 +345,6 @@ TEST_CASE("video: a window layer bound to a scene other than the game's "
   // The picture fills the window, and the clip plays on without the game.
   CHECK(seen >= 1000u);
   CHECK(other.registry().get<VideoPlayer>(e).position > 0.0);
-  h.engine->close_window(window);
+  h.engine->windows().close(window);
   h.tick();
 }
