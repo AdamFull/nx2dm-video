@@ -140,6 +140,8 @@ struct Decoder {
   nxe::audio::VoiceHandle voice;
   u64 last_dsp = 0;
   bool audio_started = false;
+  /// The I/O service had no room for the audio open: asked again next tick.
+  bool audio_refused = false;
   bool paused = false;
   bool initialized = false;
   f64 clock = 0.0;
@@ -517,6 +519,8 @@ private:
         player.seek_to = -1.0;
       }
 
+      if (decoder.audio_refused && m_audio_enabled)
+        start_audio(ctx, decoder, decoder.clock);
       take_audio(ctx, decoder);
       if (player.paused) {
         if (decoder.audio_started && !decoder.paused) {
@@ -718,6 +722,9 @@ private:
                   [path = clip.clip, hardware](nx::vfs::AsyncIoContext &) {
                     return open_video(path.view(), hardware);
                   });
+    // Refused while the service is full: the next frame asks again.
+    if (!clip.opening.valid())
+      clip.wanted = 0;
   }
 
   [[nodiscard]] const Decoder *
@@ -766,6 +773,7 @@ private:
   void start_audio(nxe::ModuleContext &ctx, Decoder &decoder,
                    const f64 start_seconds = 0.0) {
     decoder.audio_opening = {};
+    decoder.audio_refused = false;
     if (decoder.source.empty() || !ctx.config().audio || !ctx.mixer().valid())
       return;
     // Reading the file and decoding its first second waits on storage and
@@ -779,6 +787,8 @@ private:
             ? io->async({.priority = nx::task_priority::Normal},
                         [open](nx::vfs::AsyncIoContext &) { return open(); })
             : ctx.threads().async(nx::task_priority::Normal, open);
+    decoder.audio_refused =
+        !decoder.audio_opening.valid() && io != nullptr && io->accepting();
   }
 
   [[nodiscard]] static bool has_audio(const Decoder &decoder) noexcept {
