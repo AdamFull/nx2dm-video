@@ -12,12 +12,6 @@ namespace {
 constexpr u32 CHUNK_META = nx::nva::fourcc('M', 'E', 'T', 'A');
 constexpr u32 CHUNK_DATA = nx::nva::fourcc('D', 'A', 'T', 'A');
 
-[[nodiscard]] bool ends_with(const nx::string_view value,
-                             const nx::string_view suffix) noexcept {
-  return value.size() >= suffix.size() &&
-         value.substr(value.size() - suffix.size()) == suffix;
-}
-
 } // namespace
 
 bool valid_video_dimensions(const u64 width, const u64 height) noexcept {
@@ -34,7 +28,7 @@ bool valid_video_dimensions(const u64 width, const u64 height) noexcept {
 
 bool valid_video_source_path(const nx::string_view path) noexcept {
   if (path.size() < 7 || path.size() > MAX_VIDEO_ASSET_PATH_BYTES ||
-      path.front() != '/' || !ends_with(path, ".webm"))
+      path.front() != '/' || !path.ends_with(".webm"))
     return false;
 
   usize segment_begin = 1;

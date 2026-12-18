@@ -11,12 +11,6 @@
 namespace nxm::video {
 namespace {
 
-[[nodiscard]] constexpr bool ends_with(const nx::string_view value,
-                                       const nx::string_view suffix) noexcept {
-  return value.size() >= suffix.size() &&
-         value.substr(value.size() - suffix.size()) == suffix;
-}
-
 [[nodiscard]] ColourInfo classify_colour(const WebmTrack &track,
                                          const u32 height) {
   ColourInfo out;
@@ -45,7 +39,7 @@ namespace {
 
 bool read_video_file(const nx::string_view path, EncodedVideo &out) noexcept {
   try {
-    const bool explicit_cooked = ends_with(path, ".nxb");
+    const bool explicit_cooked = path.ends_with(".nxb");
     const nx::string cooked =
         explicit_cooked ? nx::string(path) : cooked_video_path(path);
     const nx::vfs::FileInfo cooked_info = nx::vfs::stat(cooked.view());
