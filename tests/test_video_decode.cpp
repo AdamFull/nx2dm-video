@@ -268,6 +268,80 @@ TEST_CASE("video demux: re-opens for a second codec id on the same object") {
   CHECK(demux.max_frame_size() >= nx::cast<usize>(len));
 }
 
+TEST_CASE("video demux: one parsed file serves the picture and the sound, and "
+          "a seek lands on the key packet at or before its time") {
+  const MountedFixtures fixtures;
+  REQUIRE(fixtures.ok);
+
+  const nx::shared_ptr<const nxm::video::WebmFile> file =
+      nxm::video::WebmFile::load("/test_audio.webm");
+  REQUIRE(file != nullptr);
+  const nxm::video::WebmTrack *const video =
+      file->index.find(nxm::video::WebmTrack::Kind::Video, "V_VP9", "V_AV01");
+  REQUIRE(video != nullptr);
+  REQUIRE(video->packets.size() > 2u);
+  for (usize i = 1; i < video->packets.size(); ++i)
+    CHECK(video->packets[i].time_ns >= video->packets[i - 1].time_ns);
+
+  const nxm::video::WebmPacket &last = video->packets.back();
+  const usize key = video->seek(last.time_ns, true);
+  REQUIRE(key < video->packets.size());
+  CHECK(video->packets[key].key);
+  CHECK(video->packets[key].time_ns <= last.time_ns);
+  for (usize i = key + 1; i < video->packets.size(); ++i)
+    CHECK_FALSE(video->packets[i].key);
+  CHECK(video->seek(last.time_ns, false) == video->packets.size() - 1);
+  CHECK(video->seek(video->packets.front().time_ns - 1, false) ==
+        video->packets.size());
+
+  nxm::video::WebmVideoDemux demux;
+  REQUIRE(demux.open(file, "V_VP9", "V_AV01"));
+  const u8 *data = nullptr;
+  long len = 0;
+  f64 pts = 0.0;
+  REQUIRE(demux.next(data, len, pts));
+  CHECK(data == file->bytes.data() + video->packets[0].offset);
+  CHECK(nx::cast<usize>(len) == video->packets[0].size);
+
+  const f64 target = nx::cast<f64>(last.time_ns) / 1e9;
+  REQUIRE(demux.seek(target));
+  REQUIRE(demux.next(data, len, pts));
+  CHECK(data == file->bytes.data() + video->packets[key].offset);
+  CHECK(pts <= target);
+
+  CHECK(nxm::video::open_webm_audio(file) != nullptr);
+  const nx::unique_ptr<nxe::audio::AudioStream> stream =
+      nxm::video::open_video_audio(file, false, 0.5);
+  REQUIRE(stream != nullptr);
+  CHECK(stream->buffered() > 0u);
+  CHECK(nxm::video::open_webm(file, "/test_audio.webm") != nullptr);
+}
+
+TEST_CASE("video demux: an index refuses a document cut short of its "
+          "segment") {
+  const MountedFixtures fixtures;
+  REQUIRE(fixtures.ok);
+
+  const nx::shared_ptr<const nxm::video::WebmFile> file =
+      nxm::video::WebmFile::load("/test.webm");
+  REQUIRE(file != nullptr);
+  const std::span<const u8> bytes = file->bytes.span();
+  nxm::video::WebmIndex index;
+  nx::string error;
+  REQUIRE(nxm::video::index_webm(bytes, index, error));
+  const nxm::video::WebmTrack *const video =
+      index.find(nxm::video::WebmTrack::Kind::Video, "V_VP9");
+  REQUIRE(video != nullptr);
+  const nxm::video::WebmPacket &last = video->packets.back();
+  const usize end = nx::cast<usize>(last.offset + last.size) - 1;
+  REQUIRE(end < bytes.size());
+  nxm::video::WebmIndex cut;
+  CHECK_FALSE(nxm::video::index_webm(bytes.first(end), cut, error));
+  CHECK(error.find("ends before") != nx::string::npos);
+  CHECK(cut.tracks.empty());
+  CHECK_FALSE(nxm::video::index_webm({}, cut, error));
+}
+
 TEST_CASE("MediaCodec planes: padded and interleaved input copies safely") {
   const u8 src[] = {1, 90, 2, 91, 3, 92, 4, 93, 5, 94, 6, 95};
   u8 dst[6] = {};

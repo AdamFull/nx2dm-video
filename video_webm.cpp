@@ -2,6 +2,7 @@
 
 #include "video/video_asset.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -14,14 +15,12 @@ namespace {
   return false;
 }
 
-[[nodiscard]] bool supported_video_codec(const char *const codec) noexcept {
-  return codec != nullptr && (std::strcmp(codec, "V_VP9") == 0 ||
-                              std::strcmp(codec, "V_AV01") == 0 ||
-                              std::strcmp(codec, "V_AV1") == 0);
-}
+// A packet costs sizeof(WebmPacket) in the index whatever its own size; this
+// bounds a document of tiny laced frames to an index of about 100 MiB.
+constexpr usize MAX_WEBM_PACKETS = 1u << 22;
 
-[[nodiscard]] bool is_vp9(const char *const codec) noexcept {
-  return codec != nullptr && std::strcmp(codec, "V_VP9") == 0;
+[[nodiscard]] bool supported_video_codec(const WebmTrack &track) noexcept {
+  return track.is("V_VP9") || track.is("V_AV01") || track.is("V_AV1");
 }
 
 // The decoders take 8-bit 4:2:0 alone: AV1's av1C says so of a track.
@@ -43,42 +42,26 @@ namespace {
   return marker == 2 && profile == 0;
 }
 
-[[nodiscard]] bool supported_audio_codec(const char *const codec) noexcept {
-  return codec != nullptr && (std::strcmp(codec, "A_OPUS") == 0 ||
-                              std::strcmp(codec, "A_VORBIS") == 0);
-}
-
-[[nodiscard]] bool contains_track(const nx::vector<long long> &tracks,
-                                  const long long number) noexcept {
-  for (const long long track : tracks)
-    if (track == number)
-      return true;
-  return false;
-}
-
 [[nodiscard]] bool vorbis_header(const u8 *const data, const usize size,
                                  const u8 kind) noexcept {
   return size >= 7 && data != nullptr && data[0] == kind &&
          std::memcmp(data + 1, "vorbis", 6) == 0;
 }
 
-[[nodiscard]] bool validate_audio_private(const mkvparser::AudioTrack &track,
+[[nodiscard]] bool validate_audio_private(const WebmTrack &track,
                                           nx::string &error) {
-  size_t size = 0;
-  const u8 *const data = track.GetCodecPrivate(size);
-  const char *const codec = track.GetCodecId();
-  const long long channels = track.GetChannels();
-  if (codec != nullptr && std::strcmp(codec, "A_OPUS") == 0) {
-    if (data == nullptr || size < 19 || size > MAX_VIDEO_CODEC_PRIVATE_BYTES ||
-        std::memcmp(data, "OpusHead", 8) != 0 ||
+  const usize size = track.codec_private.size();
+  const u8 *const data = size != 0 ? track.codec_private.data() : nullptr;
+  const long long channels = track.channels;
+  if (track.is("A_OPUS")) {
+    if (data == nullptr || size < 19 || std::memcmp(data, "OpusHead", 8) != 0 ||
         nx::cast<long long>(data[9]) != channels || data[18] != 0)
       return fail(error, "the WebM Opus setup header is invalid");
     return true;
   }
-  if (codec == nullptr || std::strcmp(codec, "A_VORBIS") != 0)
-    return false;
-  if (data == nullptr || size < 3 || size > MAX_VIDEO_CODEC_PRIVATE_BYTES ||
-      data[0] != 2)
+  if (!track.is("A_VORBIS"))
+    return fail(error, "the WebM audio codec is not Opus or Vorbis");
+  if (data == nullptr || size < 3 || data[0] != 2)
     return fail(error, "the WebM Vorbis setup headers are invalid");
 
   usize at = 1;
@@ -114,16 +97,80 @@ namespace {
   return true;
 }
 
+void read_track(const mkvparser::Track &track, WebmTrack &out) {
+  out.kind = track.GetType() == mkvparser::Track::kVideo
+                 ? WebmTrack::Kind::Video
+                 : WebmTrack::Kind::Audio;
+  out.number = track.GetNumber();
+  if (const char *const codec = track.GetCodecId(); codec != nullptr)
+    out.codec = nx::string(codec);
+  size_t private_size = 0;
+  const u8 *const priv = track.GetCodecPrivate(private_size);
+  if (priv != nullptr && private_size != 0)
+    out.codec_private.assign(priv, priv + private_size);
+  if (out.kind == WebmTrack::Kind::Video) {
+    const auto &video = static_cast<const mkvparser::VideoTrack &>(track);
+    out.width = video.GetWidth();
+    out.height = video.GetHeight();
+    out.frame_rate = video.GetFrameRate();
+    const mkvparser::Colour *const colour = video.GetColour();
+    out.matrix = colour != nullptr ? colour->matrix_coefficients
+                                   : mkvparser::Colour::kValueNotPresent;
+    out.range =
+        colour != nullptr ? colour->range : mkvparser::Colour::kValueNotPresent;
+  } else {
+    const auto &audio = static_cast<const mkvparser::AudioTrack &>(track);
+    out.channels = audio.GetChannels();
+    out.sample_rate = audio.GetSamplingRate();
+  }
+}
+
+[[nodiscard]] WebmTrack *track_of(nx::vector<WebmTrack> &tracks,
+                                  const long long number) noexcept {
+  for (WebmTrack &track : tracks)
+    if (track.number == number)
+      return &track;
+  return nullptr;
+}
+
 } // namespace
 
-bool validate_webm(const std::span<const u8> bytes,
-                   nx::string &error) noexcept {
+usize WebmTrack::seek(const long long time_ns, const bool key) const noexcept {
+  const auto after = std::upper_bound(
+      packets.begin(), packets.end(), time_ns,
+      [](const long long t, const WebmPacket &p) { return t < p.time_ns; });
+  usize at = nx::cast<usize>(after - packets.begin());
+  if (at == 0)
+    return packets.size();
+  --at;
+  while (key && !packets[at].key) {
+    if (at == 0)
+      return packets.size();
+    --at;
+  }
+  while (at > 0 && packets[at - 1].time_ns == packets[at].time_ns &&
+         packets[at - 1].key == packets[at].key)
+    --at;
+  return at;
+}
+
+const WebmTrack *WebmIndex::find(const WebmTrack::Kind kind,
+                                 const nx::string_view codec,
+                                 const nx::string_view alt) const noexcept {
+  for (const WebmTrack &track : tracks)
+    if (track.kind == kind &&
+        (track.is(codec) || (!alt.empty() && track.is(alt))))
+      return &track;
+  return nullptr;
+}
+
+bool index_webm(const std::span<const u8> bytes, WebmIndex &out,
+                nx::string &error) noexcept {
+  out.duration_ns = -1;
+  out.tracks.clear();
   error.clear();
   if (bytes.empty())
     return fail(error, "the WebM payload is empty");
-  if (bytes.size() > MAX_ENCODED_VIDEO_BYTES)
-    return fail(error, "the WebM payload exceeds the encoded-size limit");
-
   try {
     MemoryReader reader(bytes);
     mkvparser::EBMLHeader header;
@@ -138,69 +185,41 @@ bool validate_webm(const std::span<const u8> bytes,
         raw_segment == nullptr)
       return fail(error, "the WebM segment cannot be opened");
     const std::unique_ptr<mkvparser::Segment> segment(raw_segment);
+    // mkvparser reads a segment cut short as one of unknown size, which only
+    // a live stream writes.
+    long size_length = 0;
+    const long long declared =
+        mkvparser::ReadUInt(&reader, segment->m_element_start + 4, size_length);
+    if (declared >= 0 && size_length > 0 && size_length <= 8 &&
+        declared != (1LL << (7 * size_length)) - 1 &&
+        segment->m_start + declared > nx::cast<long long>(bytes.size()))
+      return fail(error, "the WebM document ends before its segment does");
     if (segment->Load() < 0)
       return fail(error, "the WebM segment is truncated or malformed");
+    out.duration_ns = segment->GetDuration();
 
     const mkvparser::Tracks *const tracks = segment->GetTracks();
     if (tracks == nullptr)
       return fail(error, "the WebM document has no tracks");
-
-    nx::vector<long long> relevant_tracks;
-    long long video_track = 0;
-    bool vp9 = false;
-    relevant_tracks.reserve(tracks->GetTracksCount());
     for (unsigned long i = 0; i < tracks->GetTracksCount(); ++i) {
       const mkvparser::Track *const track = tracks->GetTrackByIndex(i);
       if (track == nullptr || track->GetNumber() <= 0)
         return fail(error, "the WebM document has invalid track metadata");
-
       size_t private_size = 0;
       (void)track->GetCodecPrivate(private_size);
       if (private_size > MAX_VIDEO_CODEC_PRIVATE_BYTES)
         return fail(error, "a WebM codec-private payload is too large");
-
-      if (track->GetType() == mkvparser::Track::kVideo) {
-        if (!supported_video_codec(track->GetCodecId()))
-          return fail(error, "the WebM video codec is not VP9 or AV1");
-        if (video_track != 0)
-          return fail(error, "the WebM document has more than one video track");
-        vp9 = is_vp9(track->GetCodecId());
-        size_t config_size = 0;
-        const u8 *const config = track->GetCodecPrivate(config_size);
-        if (!vp9 && !av1_config_decodes(config, config_size))
-          return fail(error,
-                      "the WebM AV1 track is not 8-bit 4:2:0, or does not say");
-        const auto *const video =
-            static_cast<const mkvparser::VideoTrack *>(track);
-        const long long width = video->GetWidth();
-        const long long height = video->GetHeight();
-        if (width <= 0 || height <= 0 ||
-            !valid_video_dimensions(nx::cast<u64>(width),
-                                    nx::cast<u64>(height)))
-          return fail(error, "the WebM video dimensions are invalid");
-        const f64 frame_rate = video->GetFrameRate();
-        if (std::isfinite(frame_rate) && frame_rate > MAX_VIDEO_FRAME_RATE)
-          return fail(error, "the WebM frame rate exceeds the runtime limit");
-        video_track = track->GetNumber();
-        relevant_tracks.push_back(track->GetNumber());
-      } else if (track->GetType() == mkvparser::Track::kAudio) {
-        if (!supported_audio_codec(track->GetCodecId()))
-          return fail(error, "the WebM audio codec is not Opus or Vorbis");
-        const auto *const audio =
-            static_cast<const mkvparser::AudioTrack *>(track);
-        if (audio->GetChannels() < 1 || audio->GetChannels() > 2)
-          return fail(error,
-                      "the WebM audio track must have one or two channels");
-        if (!validate_audio_private(*audio, error))
-          return false;
-        relevant_tracks.push_back(track->GetNumber());
-      }
+      if (track->GetType() != mkvparser::Track::kVideo &&
+          track->GetType() != mkvparser::Track::kAudio)
+        continue;
+      if (track_of(out.tracks, track->GetNumber()) != nullptr)
+        return fail(error, "two WebM tracks share a number");
+      WebmTrack read;
+      read_track(*track, read);
+      out.tracks.push_back(std::move(read));
     }
-    if (video_track == 0)
-      return fail(error, "the WebM document has no video track");
 
-    nx::vector<u8> scratch;
-    bool found_media_packet = false;
+    usize packets = 0;
     for (const mkvparser::Cluster *cluster = segment->GetFirst();
          cluster != nullptr && !cluster->EOS();
          cluster = segment->GetNext(cluster)) {
@@ -208,27 +227,39 @@ bool validate_webm(const std::span<const u8> bytes,
       long status = cluster->GetFirst(entry);
       while (status >= 0 && entry != nullptr && !entry->EOS()) {
         const mkvparser::Block *const block = entry->GetBlock();
-        if (block != nullptr &&
-            contains_track(relevant_tracks, block->GetTrackNumber())) {
-          if (block->GetFrameCount() <= 0)
+        WebmTrack *const track =
+            block != nullptr ? track_of(out.tracks, block->GetTrackNumber())
+                             : nullptr;
+        if (track != nullptr) {
+          const int count = block->GetFrameCount();
+          if (count <= 0)
             return fail(error, "a WebM block has no frames");
-          found_media_packet = true;
-          for (int frame_index = 0; frame_index < block->GetFrameCount();
-               ++frame_index) {
-            const mkvparser::Block::Frame &frame = block->GetFrame(frame_index);
+          // seek() searches by time, so a block stamped before its
+          // predecessor keeps the predecessor's time.
+          const long long time = track->packets.empty()
+                                     ? block->GetTime(cluster)
+                                     : nx::max(block->GetTime(cluster),
+                                               track->packets.back().time_ns);
+          packets += nx::cast<usize>(count);
+          if (packets > MAX_WEBM_PACKETS)
+            return fail(error, "the WebM document has too many packets");
+          for (int i = 0; i < count; ++i) {
+            const mkvparser::Block::Frame &frame = block->GetFrame(i);
             if (frame.len <= 0 ||
                 nx::cast<usize>(frame.len) > MAX_VIDEO_PACKET_BYTES)
               return fail(error, "a WebM packet has an invalid size");
-            scratch.resize(nx::cast<usize>(frame.len));
-            if (frame.Read(&reader, scratch.data()) < 0)
+            if (frame.pos < 0 || nx::cast<u64>(frame.pos) > bytes.size() ||
+                nx::cast<u64>(frame.len) >
+                    bytes.size() - nx::cast<u64>(frame.pos))
               return fail(error, "a WebM packet is truncated");
-            if (vp9 && block->GetTrackNumber() == video_track &&
-                !vp9_frame_decodes(scratch[0]))
-              return fail(error, "the WebM VP9 stream is not profile 0 "
-                                 "(8-bit 4:2:0)");
+            track->packets.push_back({.offset = nx::cast<u64>(frame.pos),
+                                      .size = nx::cast<u32>(frame.len),
+                                      .key = block->IsKey(),
+                                      .time_ns = time});
+            track->largest_packet =
+                nx::max(track->largest_packet, nx::cast<usize>(frame.len));
           }
         }
-
         const mkvparser::BlockEntry *next = nullptr;
         status = cluster->GetNext(entry, next);
         entry = next;
@@ -236,8 +267,64 @@ bool validate_webm(const std::span<const u8> bytes,
       if (status < 0)
         return fail(error, "the WebM cluster structure is malformed");
     }
+    return true;
+  } catch (...) {
+    return fail(error, "resource exhaustion while reading WebM");
+  }
+}
+
+bool validate_webm(const std::span<const u8> bytes,
+                   nx::string &error) noexcept {
+  error.clear();
+  if (bytes.empty())
+    return fail(error, "the WebM payload is empty");
+  if (bytes.size() > MAX_ENCODED_VIDEO_BYTES)
+    return fail(error, "the WebM payload exceeds the encoded-size limit");
+
+  try {
+    WebmIndex index;
+    if (!index_webm(bytes, index, error))
+      return false;
+    const WebmTrack *video = nullptr;
+    bool found_media_packet = false;
+    for (const WebmTrack &track : index.tracks) {
+      found_media_packet = found_media_packet || !track.packets.empty();
+      if (track.kind == WebmTrack::Kind::Audio) {
+        if (!track.is("A_OPUS") && !track.is("A_VORBIS"))
+          return fail(error, "the WebM audio codec is not Opus or Vorbis");
+        if (track.channels < 1 || track.channels > 2)
+          return fail(error,
+                      "the WebM audio track must have one or two channels");
+        if (!validate_audio_private(track, error))
+          return false;
+        continue;
+      }
+      if (!supported_video_codec(track))
+        return fail(error, "the WebM video codec is not VP9 or AV1");
+      if (video != nullptr)
+        return fail(error, "the WebM document has more than one video track");
+      if (!track.is("V_VP9") && !av1_config_decodes(track.codec_private.data(),
+                                                    track.codec_private.size()))
+        return fail(error,
+                    "the WebM AV1 track is not 8-bit 4:2:0, or does not say");
+      if (track.width <= 0 || track.height <= 0 ||
+          !valid_video_dimensions(nx::cast<u64>(track.width),
+                                  nx::cast<u64>(track.height)))
+        return fail(error, "the WebM video dimensions are invalid");
+      if (std::isfinite(track.frame_rate) &&
+          track.frame_rate > MAX_VIDEO_FRAME_RATE)
+        return fail(error, "the WebM frame rate exceeds the runtime limit");
+      video = &track;
+    }
+    if (video == nullptr)
+      return fail(error, "the WebM document has no video track");
     if (!found_media_packet)
       return fail(error, "the WebM media tracks have no packets");
+    if (video->is("V_VP9"))
+      for (const WebmPacket &packet : video->packets)
+        if (!vp9_frame_decodes(bytes[nx::cast<usize>(packet.offset)]))
+          return fail(error, "the WebM VP9 stream is not profile 0 "
+                             "(8-bit 4:2:0)");
     return true;
   } catch (...) {
     return fail(error, "resource exhaustion while validating WebM");

@@ -130,13 +130,22 @@ struct Active {
 /// the device - it advances the clock the render thread paces the picture
 /// against, and reads end-of-stream back through the atomic the render thread
 /// writes.
+/// A clip's audio track, opened and primed, with the file it reads.
+struct OpenedAudio {
+  nx::shared_ptr<const WebmFile> file;
+  nx::unique_ptr<nxe::audio::AudioStream> stream;
+};
+
 struct Decoder {
   u32 scene = 0;
   nxe::scene::Entity owner{};
   nx::unique_ptr<nxe::audio::AudioStream> audio;
   /// The audio track being opened and primed off the frame; the clock holds
   /// until it plays, so picture and sound start together.
-  nx::future<nx::unique_ptr<nxe::audio::AudioStream>> audio_opening;
+  nx::future<OpenedAudio> audio_opening;
+  /// The parsed file the audio track last opened from, reopened from by a seek
+  /// or loop change; dropped when the source changes.
+  nx::shared_ptr<const WebmFile> audio_file;
   nxe::audio::VoiceHandle voice;
   u64 last_dsp = 0;
   bool audio_started = false;
@@ -436,6 +445,7 @@ private:
         const ResolvedClip resolved = resolve_clip(player);
         decoder.error = descriptor_error(player, resolved);
         decoder.source = resolved.source;
+        decoder.audio_file = {};
         decoder.loop = resolved.loop;
         decoder.player_clip = player.clip;
         player.looping = resolved.loop;
@@ -457,6 +467,7 @@ private:
         const ResolvedClip resolved = resolve_clip(player);
         decoder.error = descriptor_error(player, resolved);
         decoder.source = resolved.source;
+        decoder.audio_file = {};
         decoder.loop = resolved.loop;
         decoder.player_clip = player.clip;
         player.looping = resolved.loop;
@@ -485,6 +496,7 @@ private:
           } else {
             decoder.error.clear();
             decoder.source = resolved.source;
+            decoder.audio_file = {};
             decoder.loop = resolved.loop;
             player.looping = resolved.loop;
             decoder.player_looping = resolved.loop;
@@ -778,8 +790,13 @@ private:
       return;
     // Reading the file and decoding its first second waits on storage and
     // costs a frame's worth of CPU; the I/O service's blocking threads take it.
-    auto open = [path = decoder.source, loop = decoder.loop, start_seconds] {
-      return open_video_audio(path.view(), loop, start_seconds);
+    auto open = [path = decoder.source, file = decoder.audio_file,
+                 loop = decoder.loop, start_seconds] {
+      nx::shared_ptr<const WebmFile> read =
+          file != nullptr ? file : WebmFile::load(path.view());
+      nx::unique_ptr<nxe::audio::AudioStream> stream =
+          open_video_audio(read, loop, start_seconds);
+      return OpenedAudio{std::move(read), std::move(stream)};
     };
     nx::vfs::AsyncIoService *const io = ctx.async_io();
     decoder.audio_opening =
@@ -799,9 +816,12 @@ private:
   void take_audio(nxe::ModuleContext &ctx, Decoder &decoder) {
     if (!decoder.audio_opening.valid() || !decoder.audio_opening.ready())
       return;
-    nx::unique_ptr<nxe::audio::AudioStream> stream =
-        decoder.audio_opening.failed() ? nullptr : decoder.audio_opening.get();
+    OpenedAudio opened = decoder.audio_opening.failed()
+                             ? OpenedAudio{}
+                             : decoder.audio_opening.get();
     decoder.audio_opening = {};
+    decoder.audio_file = std::move(opened.file);
+    nx::unique_ptr<nxe::audio::AudioStream> stream = std::move(opened.stream);
     if (stream == nullptr || !ctx.mixer().valid())
       return;
     const nxe::audio::VoiceHandle voice = ctx.mixer().play(*stream, {});

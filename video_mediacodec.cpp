@@ -81,10 +81,10 @@ public:
           m_reader); // owns m_window; that must not be freed too
   }
 
-  [[nodiscard]] bool open(const nx::string_view path) {
-    if (m_demux.open(path, "V_VP9")) {
+  [[nodiscard]] bool open(const nx::shared_ptr<const WebmFile> &file) {
+    if (m_demux.open(file, "V_VP9")) {
       m_mime = MIME_VP9;
-    } else if (m_demux.open(path, "V_AV01", "V_AV1")) {
+    } else if (m_demux.open(file, "V_AV01", "V_AV1")) {
       m_mime = MIME_AV1;
     } else {
       return false;
@@ -452,10 +452,10 @@ private:
 
 } // namespace
 
-SourcePtr open_media_codec(const nx::string_view path) {
+SourcePtr open_media_codec(const nx::shared_ptr<const WebmFile> &file) {
   try {
     auto source = std::make_unique<MediaCodecSource>();
-    if (source->open(path))
+    if (source->open(file))
       return source;
     return nullptr;
   } catch (...) {
@@ -469,7 +469,9 @@ SourcePtr open_media_codec(const nx::string_view path) {
 
 namespace nxm::video {
 
-SourcePtr open_media_codec(nx::string_view) { return nullptr; }
+SourcePtr open_media_codec(const nx::shared_ptr<const WebmFile> &) {
+  return nullptr;
+}
 
 } // namespace nxm::video
 

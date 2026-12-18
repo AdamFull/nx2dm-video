@@ -230,16 +230,19 @@ OpenedVideo open_video(const nx::string_view path, const bool hardware) {
   }
   // The hardware block where it can take the clip (VP9 only, for now), the
   // CPU decoder otherwise.
+  const nx::shared_ptr<const WebmFile> file = WebmFile::load(path);
+  if (file == nullptr)
+    return out;
   if (hardware) {
     auto demux = std::make_unique<WebmVideoDemux>();
-    if (demux->open(path, "V_VP9")) {
+    if (demux->open(file, "V_VP9")) {
       out.vp9 = std::move(demux);
       return out;
     }
   }
-  out.cpu = open_media_codec(path);
+  out.cpu = open_media_codec(file);
   if (!out.cpu)
-    out.cpu = open_webm(path);
+    out.cpu = open_webm(file, path);
   return out;
 }
 

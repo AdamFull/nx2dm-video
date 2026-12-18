@@ -93,8 +93,9 @@ public:
   WebmVp9Source(const WebmVp9Source &) = delete;
   WebmVp9Source &operator=(const WebmVp9Source &) = delete;
 
-  [[nodiscard]] bool open(const nx::string_view path) {
-    if (!m_demux.open(path, "V_VP9"))
+  [[nodiscard]] bool open(const nx::shared_ptr<const WebmFile> &file,
+                          const nx::string_view path) {
+    if (!m_demux.open(file, "V_VP9"))
       return false;
     if (!init_decoder()) {
       nx::logw("video: cannot init VP9 decoder for '{}'", path);
@@ -305,8 +306,9 @@ public:
   WebmAv1Source(const WebmAv1Source &) = delete;
   WebmAv1Source &operator=(const WebmAv1Source &) = delete;
 
-  [[nodiscard]] bool open(const nx::string_view path) {
-    if (!m_demux.open(path, "V_AV01", "V_AV1"))
+  [[nodiscard]] bool open(const nx::shared_ptr<const WebmFile> &file,
+                          const nx::string_view path) {
+    if (!m_demux.open(file, "V_AV01", "V_AV1"))
       return false;
     m_frame_pool.width = m_demux.width();
     m_frame_pool.height = m_demux.height();
@@ -420,12 +422,19 @@ private:
 } // namespace
 
 SourcePtr open_webm(const nx::string_view path) {
+  return open_webm(WebmFile::load(path), path);
+}
+
+SourcePtr open_webm(const nx::shared_ptr<const WebmFile> &file,
+                    const nx::string_view path) {
+  if (file == nullptr)
+    return nullptr;
   try {
     auto vp9 = std::make_unique<WebmVp9Source>();
-    if (vp9->open(path))
+    if (vp9->open(file, path))
       return vp9;
     auto av1 = std::make_unique<WebmAv1Source>();
-    if (av1->open(path))
+    if (av1->open(file, path))
       return av1;
     nx::logw("video: '{}' has no VP9 or AV1 track", path);
     return nullptr;

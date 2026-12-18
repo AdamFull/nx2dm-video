@@ -1,5 +1,6 @@
 #pragma once
 
+#include "video/video_demux.h"
 #include "video/video_source.h"
 
 #include "core/foundation/strings/utf8_string_view.h"
@@ -15,6 +16,7 @@ namespace mediacodec_detail {
 
 }
 
-[[nodiscard]] SourcePtr open_media_codec(nx::string_view path);
+[[nodiscard]] SourcePtr
+open_media_codec(const nx::shared_ptr<const WebmFile> &file);
 
 }
