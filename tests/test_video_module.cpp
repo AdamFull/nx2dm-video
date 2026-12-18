@@ -350,3 +350,39 @@ TEST_CASE("video: a window layer bound to a scene other than the game's "
   h.engine->windows().close(window);
   h.tick();
 }
+
+TEST_CASE("video: a player whose clip changes opens the new one") {
+  Harness h;
+  if (!h.ready)
+    SKIP_NO_DEVICE();
+  REQUIRE(h.fixture.valid());
+  const scene::SceneId id = h.engine->scenes().create_preview();
+  scene::Scene &other = *h.engine->scenes().find(id);
+  const scene::Entity e = other.create_node("clip");
+  VideoPlayer &player = other.registry().emplace<VideoPlayer>(e);
+  player.clip = "/missing.nxvid";
+  player.fullscreen = false;
+  player.world_space = true;
+  player.rect = {-1.f, -1.f, 1.f, 1.f};
+
+  const rt::WindowId window =
+      h.engine->windows().open({.title = "clip", .width = 64, .height = 64});
+  REQUIRE(window.valid());
+  REQUIRE(h.engine->windows().set_frame(window, WindowFrame::Preview));
+  REQUIRE(h.engine->bind_layer_view(window, PREVIEW_LAYER, id,
+                                    {.eye = {0.f, 0.f}, .ortho_height = 2.f}));
+  std::optional<FrameCapture> image = capture(h, window);
+  REQUIRE(image.has_value());
+  CHECK(drawn(*image) < 1000u);
+
+  other.registry().get<VideoPlayer>(e).clip = nx::string(DESCRIPTOR);
+  usize seen = 0;
+  for (u32 attempt = 0; attempt < 20 && seen < 1000u; ++attempt) {
+    image = capture(h, window);
+    REQUIRE(image.has_value());
+    seen = drawn(*image);
+  }
+  CHECK(seen >= 1000u);
+  h.engine->windows().close(window);
+  h.tick();
+}

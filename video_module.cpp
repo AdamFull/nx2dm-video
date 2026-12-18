@@ -54,14 +54,15 @@ struct ResolvedClip {
   bool valid = false;
 };
 
-[[nodiscard]] ResolvedClip resolve_clip(const VideoPlayer &player) {
-  if (nx::string_view(player.clip).ends_with(".nxvid")) {
+[[nodiscard]] ResolvedClip resolve_clip(const nx::string_view player_clip,
+                                        const bool looping) {
+  if (player_clip.ends_with(".nxvid")) {
     VideoClip clip;
-    if (load_video_clip(player.clip, clip))
+    if (load_video_clip(player_clip, clip))
       return {clip.source, clip.loop, true};
-    return {{}, player.looping, false};
+    return {{}, looping, false};
   }
-  return {player.clip, player.looping, !player.clip.empty()};
+  return {nx::string(player_clip), looping, !player_clip.empty()};
 }
 
 [[nodiscard]] u64 file_stamp(const nx::string_view path) noexcept {
@@ -87,6 +88,24 @@ struct ResolvedClip {
   const nx::string selected_source = selected_video_file(source);
   return stamp.combine(file_stamp(selected_source.view())).value();
 }
+
+/// A player's clip as its descriptor names it, and the stamp of the files it
+/// came from: read off the frame, since both touch storage.
+struct Resolution {
+  ResolvedClip clip;
+  u64 stamp = 0;
+};
+
+[[nodiscard]] Resolution resolve(const nx::string_view player_clip,
+                                 const bool looping,
+                                 const nx::string_view kept_source) {
+  Resolution out{resolve_clip(player_clip, looping)};
+  out.stamp = dependency_stamp(
+      player_clip, out.clip.valid ? out.clip.source.view() : kept_source);
+  return out;
+}
+
+enum class Resolve : u8 { None, Open, Reload };
 
 /// What the render job learns of a decoder's clip, for the frame to read.
 struct ClipState {
@@ -146,6 +165,13 @@ struct Decoder {
   /// The parsed file the audio track last opened from, reopened from by a seek
   /// or loop change; dropped when the source changes.
   nx::shared_ptr<const WebmFile> audio_file;
+  /// The player's clip being resolved, and whether it opens or reloads it.
+  nx::future<Resolution> resolving;
+  Resolve resolving_for = Resolve::None;
+  /// A resolve not yet accepted by the I/O service.
+  Resolve due = Resolve::None;
+  /// A resolved clip has been opened; nothing draws or plays before it.
+  bool opened = false;
   nxe::audio::VoiceHandle voice;
   u64 last_dsp = 0;
   bool audio_started = false;
@@ -404,7 +430,7 @@ private:
           if (!player.autoplay)
             return;
           const Decoder *const decoder = find_decoder(id, entity);
-          if (decoder == nullptr ||
+          if (decoder == nullptr || !decoder->opened ||
               (decoder->source.empty() && !decoder->error.empty()))
             return;
           VideoItem item;
@@ -440,78 +466,33 @@ private:
     for (const Active &a : active) {
       VideoPlayer &player = *a.player;
       Decoder &decoder = decoder_for(id, a.entity);
-      if (!decoder.initialized) {
+      if (!decoder.initialized || player.clip != decoder.player_clip) {
         decoder.initialized = true;
-        const ResolvedClip resolved = resolve_clip(player);
-        decoder.error = descriptor_error(player, resolved);
-        decoder.source = resolved.source;
-        decoder.audio_file = {};
-        decoder.loop = resolved.loop;
         decoder.player_clip = player.clip;
-        player.looping = resolved.loop;
-        decoder.player_looping = player.looping;
-        decoder.source_stamp =
-            dependency_stamp(player.clip.view(), decoder.source.view());
         decoder.checked_epoch = m_reload_epoch;
-        if (m_audio_enabled)
-          start_audio(ctx, decoder);
-      } else if (player.clip != decoder.player_clip) {
-        decoder.audio_opening = {};
-        if (decoder.audio_started) {
-          if (ctx.mixer().valid())
-            ctx.mixer().stop(decoder.voice);
-          m_dying_streams.push_back({std::move(decoder.audio), decoder.voice});
-          decoder.voice = {};
-          decoder.audio_started = false;
-        }
-        const ResolvedClip resolved = resolve_clip(player);
-        decoder.error = descriptor_error(player, resolved);
-        decoder.source = resolved.source;
-        decoder.audio_file = {};
-        decoder.loop = resolved.loop;
-        decoder.player_clip = player.clip;
-        player.looping = resolved.loop;
-        decoder.player_looping = player.looping;
-        decoder.source_stamp =
-            dependency_stamp(player.clip.view(), decoder.source.view());
+        decoder.due = Resolve::Open;
+      } else if (decoder.checked_epoch != m_reload_epoch) {
         decoder.checked_epoch = m_reload_epoch;
-        ++decoder.generation;
-        decoder.clock = 0.0;
-        decoder.state->finished.store(false, std::memory_order_relaxed);
-        if (m_audio_enabled)
-          start_audio(ctx, decoder);
+        if (decoder.due == Resolve::None)
+          decoder.due = Resolve::Reload;
       }
-
-      if (decoder.checked_epoch != m_reload_epoch) {
-        decoder.checked_epoch = m_reload_epoch;
-        const u64 probed =
-            dependency_stamp(player.clip.view(), decoder.source.view());
-        if (probed != decoder.source_stamp) {
-          const ResolvedClip resolved = resolve_clip(player);
-          if (!resolved.valid) {
-            // Remember the rejected descriptor generation without disturbing
-            // the decoder. A subsequent save changes the stamp and retries.
-            decoder.source_stamp = probed;
-            decoder.error = descriptor_error(player, resolved);
-          } else {
-            decoder.error.clear();
-            decoder.source = resolved.source;
-            decoder.audio_file = {};
-            decoder.loop = resolved.loop;
-            player.looping = resolved.loop;
-            decoder.player_looping = resolved.loop;
-            decoder.source_stamp =
-                dependency_stamp(player.clip.view(), decoder.source.view());
-            decoder.state->finished.store(false, std::memory_order_relaxed);
-            ++decoder.generation;
-            if (has_audio(decoder))
-              reseat_audio(ctx, decoder, decoder.clock);
-            else if (m_audio_enabled)
-              start_audio(ctx, decoder, decoder.clock);
-            nx::logd("video: reloaded '{}' at {:.3f}s", player.clip,
-                     decoder.clock);
-          }
-        }
+      if (decoder.due == Resolve::Open ||
+          (decoder.due == Resolve::Reload && !decoder.resolving.valid()))
+        start_resolve(ctx, decoder, player);
+      if (decoder.resolving.valid() && decoder.resolving.ready()) {
+        const Resolve why = decoder.resolving_for;
+        Resolution resolution =
+            decoder.resolving.failed() ? Resolution{} : decoder.resolving.get();
+        decoder.resolving = {};
+        if (why == Resolve::Open)
+          open_clip(ctx, decoder, player, resolution);
+        else
+          reload_clip(ctx, decoder, player, resolution);
+      }
+      if (!decoder.opened) {
+        player.position = 0.0;
+        player.finished = false;
+        continue;
       }
 
       if (player.looping != decoder.player_looping) {
@@ -558,11 +539,85 @@ private:
     }
   }
 
-  [[nodiscard]] static nx::string descriptor_error(const VideoPlayer &player,
-                                                   const ResolvedClip &clip) {
-    if (clip.valid || !nx::string_view(player.clip).ends_with(".nxvid"))
+  [[nodiscard]] static nx::string
+  descriptor_error(const nx::string_view player_clip,
+                   const ResolvedClip &clip) {
+    if (clip.valid || !player_clip.ends_with(".nxvid"))
       return {};
-    return nx::format("the video descriptor '{}' did not load", player.clip);
+    return nx::format("the video descriptor '{}' did not load", player_clip);
+  }
+
+  void start_resolve(nxe::ModuleContext &ctx, Decoder &decoder,
+                     const VideoPlayer &player) {
+    const Resolve why = decoder.due;
+    auto job = [clip = player.clip, looping = player.looping,
+                kept = why == Resolve::Reload ? decoder.source : nx::string{}] {
+      return resolve(clip.view(), looping, kept.view());
+    };
+    nx::vfs::AsyncIoService *const io = ctx.async_io();
+    decoder.resolving =
+        io != nullptr
+            ? io->async({.priority = nx::task_priority::Normal},
+                        [job](nx::vfs::AsyncIoContext &) { return job(); })
+            : ctx.threads().async(nx::task_priority::Normal, job);
+    if (!decoder.resolving.valid())
+      return;
+    decoder.resolving_for = why;
+    decoder.due = Resolve::None;
+  }
+
+  void open_clip(nxe::ModuleContext &ctx, Decoder &decoder, VideoPlayer &player,
+                 const Resolution &resolution) {
+    if (decoder.opened) {
+      decoder.audio_opening = {};
+      if (decoder.audio_started) {
+        if (ctx.mixer().valid())
+          ctx.mixer().stop(decoder.voice);
+        m_dying_streams.push_back({std::move(decoder.audio), decoder.voice});
+        decoder.voice = {};
+        decoder.audio_started = false;
+      }
+      ++decoder.generation;
+      decoder.clock = 0.0;
+      decoder.state->finished.store(false, std::memory_order_relaxed);
+    }
+    decoder.opened = true;
+    decoder.error =
+        descriptor_error(decoder.player_clip.view(), resolution.clip);
+    decoder.source = resolution.clip.source;
+    decoder.audio_file = {};
+    decoder.loop = resolution.clip.loop;
+    player.looping = resolution.clip.loop;
+    decoder.player_looping = player.looping;
+    decoder.source_stamp = resolution.stamp;
+    if (m_audio_enabled)
+      start_audio(ctx, decoder);
+  }
+
+  void reload_clip(nxe::ModuleContext &ctx, Decoder &decoder,
+                   VideoPlayer &player, const Resolution &resolution) {
+    if (resolution.stamp == decoder.source_stamp)
+      return;
+    decoder.source_stamp = resolution.stamp;
+    if (!resolution.clip.valid) {
+      // The decoder keeps playing; the next save changes the stamp and retries.
+      decoder.error =
+          descriptor_error(decoder.player_clip.view(), resolution.clip);
+      return;
+    }
+    decoder.error.clear();
+    decoder.source = resolution.clip.source;
+    decoder.audio_file = {};
+    decoder.loop = resolution.clip.loop;
+    player.looping = resolution.clip.loop;
+    decoder.player_looping = resolution.clip.loop;
+    decoder.state->finished.store(false, std::memory_order_relaxed);
+    ++decoder.generation;
+    if (has_audio(decoder))
+      reseat_audio(ctx, decoder, decoder.clock);
+    else if (m_audio_enabled)
+      start_audio(ctx, decoder, decoder.clock);
+    nx::logd("video: reloaded '{}' at {:.3f}s", player.clip, decoder.clock);
   }
 
   /// What the render job has made of @p e's clip in @p scene.
