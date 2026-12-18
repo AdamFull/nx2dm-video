@@ -20,7 +20,10 @@ namespace gfx = nx::gfx;
 namespace nxm::video {
 namespace {
 
-}
+// The decoder's submission ring: one more would wait on the GPU.
+constexpr i32 HW_CATCH_UP_DECODES_PER_FRAME = 4;
+
+} // namespace
 
 struct HwVideoSource::Impl {
   nx::gfx::video::video_decoder decoder;
@@ -36,6 +39,9 @@ struct HwVideoSource::Impl {
   GpuFrame frame;
   bool valid = false;
   bool finished = false;
+  /// Set by a seek until the decode reaches the target; meanwhile the last
+  /// picture stays.
+  bool catching_up = false;
 
   bool demux_next() {
     const u8 *data = nullptr;
@@ -139,6 +145,7 @@ bool HwVideoSource::seek(const f64 target_seconds, const bool looping) {
   m->current_pts = -1.0;
   m->finished = false;
   m->have_next = false;
+  m->catching_up = true;
   m->pull_next(false);
   return m->have_next;
 }
@@ -157,7 +164,8 @@ GpuFrame HwVideoSource::frame_at(const f64 target_seconds, const bool looping) {
   bool advanced = false;
   u32 shown_w = 0;
   u32 shown_h = 0;
-  i32 steps = MAX_VIDEO_DECODE_STEPS_PER_ADVANCE;
+  i32 steps = m->catching_up ? HW_CATCH_UP_DECODES_PER_FRAME
+                             : MAX_VIDEO_DECODE_STEPS_PER_ADVANCE;
   while (steps-- > 0 && m->have_next && m->next_due <= target_seconds) {
     bool shown = false;
     u32 w = 0;
@@ -177,7 +185,10 @@ GpuFrame HwVideoSource::frame_at(const f64 target_seconds, const bool looping) {
       m->finished = true;
   }
 
-  if (advanced && m->decoder.show_last()) {
+  if (m->catching_up &&
+      (!m->have_next || m->next_due > target_seconds))
+    m->catching_up = false;
+  if (advanced && !m->catching_up && m->decoder.show_last()) {
     m->frame.luma = m->decoder.luma_texture();
     m->frame.chroma = m->decoder.chroma_texture();
     m->frame.colour = m->demux->colour();

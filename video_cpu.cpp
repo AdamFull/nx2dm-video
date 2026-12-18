@@ -11,7 +11,9 @@
 
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <span>
+#include <utility>
 
 namespace gfx = nx::gfx;
 
@@ -53,14 +55,13 @@ public:
     if (!std::isfinite(target_seconds))
       return false;
     const f64 target = nx::max(target_seconds, 0.0);
-    // A decode in flight is still moving the playback.
-    if (m_decoding.valid()) {
-      m_decoding.wait();
-      m_decoding = {};
-    }
-    const f64 duration = m_playback->duration();
     const f64 local =
-        looping && duration > 0.0 ? std::fmod(target, duration) : target;
+        looping && m_duration > 0.0 ? std::fmod(target, m_duration) : target;
+    if (m_workers != nullptr) {
+      m_seek = SeekRequest{.local = local, .target = target};
+      m_finished = false;
+      return true;
+    }
     if (!m_playback->seek(local, target))
       return false;
     m_finished = false;
@@ -79,20 +80,24 @@ public:
       return m_frame;
     }
     // Uploads what the last call's decode made and starts the next on a
-    // worker: the picture is a frame behind its target, and the render job
-    // never decodes.
+    // worker, seeking first when asked: the picture is a frame behind its
+    // target, and the render job never decodes or seeks.
     if (m_decoding.valid()) {
       if (!m_decoding.ready())
         return m_frame;
       const VideoFrame *const decoded =
           m_decoding.failed() ? nullptr : m_decoding.get();
       m_decoding = {};
-      show(decoded);
+      if (!m_seek)
+        show(decoded);
     }
     m_playback->set_looping(looping);
     m_decoding = m_workers->async(
         nx::task_priority::Normal,
-        [playback = m_playback, target_seconds]() -> const VideoFrame * {
+        [playback = m_playback, seek = std::exchange(m_seek, std::nullopt),
+         target_seconds]() -> const VideoFrame * {
+          if (seek && !playback->seek(seek->local, seek->target))
+            return nullptr;
           return playback->advance_to(target_seconds);
         });
     return m_frame;
@@ -199,6 +204,12 @@ private:
   /// dropped mid-decode.
   nx::shared_ptr<PacedPlayback> m_playback;
   nx::future<const VideoFrame *> m_decoding;
+  struct SeekRequest {
+    f64 local = 0.0;
+    f64 target = 0.0;
+  };
+  /// Taken by the next decode; the one in flight shows nothing.
+  std::optional<SeekRequest> m_seek;
   gfx::texture_handle m_luma;
   gfx::texture_handle m_chroma;
   nx::vector<u8> m_chroma_scratch;

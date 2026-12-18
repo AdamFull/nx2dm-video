@@ -668,9 +668,18 @@ TEST_CASE("hw source: a webm clip decodes and paces on the hardware path") {
   nxm::video::HwVideoSource resumed;
   REQUIRE(resumed.open(fixture.device,
                        nxm::video::open_video("/test.webm", true).vp9));
+  REQUIRE(resumed.frame_at(0.0, false).valid());
   REQUIRE(resumed.seek(1.0, false));
-  REQUIRE(resumed.frame_at(1.0, false).valid());
+  // A seek catches up a few decodes a frame, keeping the last picture.
+  CHECK(resumed.frame_at(1.0, false).valid());
+  u32 calls = 1;
+  while (resumed.position() < 0.8 && calls < 100) {
+    (void)resumed.frame_at(1.0, false);
+    ++calls;
+  }
+  CHECK(calls > 1u);
   CHECK(resumed.position() > 0.8);
+  CHECK(resumed.position() < 1.2);
 
   nxm::video::HwVideoSource looped;
   REQUIRE(looped.open(fixture.device,
