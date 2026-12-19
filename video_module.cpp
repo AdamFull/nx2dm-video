@@ -620,6 +620,7 @@ private:
     nx::logd("video: reloaded '{}' at {:.3f}s", player.clip, decoder.clock);
   }
 
+#if NX_WITH_EDITOR
   /// What the render job has made of @p e's clip in @p scene.
   [[nodiscard]] VideoStatus status(const nxe::scene::Scene &scene,
                                    const nxe::scene::Entity e) const {
@@ -640,6 +641,7 @@ private:
     }
     return out;
   }
+#endif
 
   [[nodiscard]] f64 advance_clock(nxe::ModuleContext &ctx, Decoder &decoder,
                                   const f64 dt) {
