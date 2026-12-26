@@ -56,5 +56,10 @@ float4 fs_main(VertexOutput input): SV_Target {
     const float2 uv = input.uv * pc.uv_scale;
     const float y = pc.luma.sample(uv).r;
     const float2 c = pc.chroma.sample(uv).rg;
-    return float4(ycbcr_to_rgb(y, c.r, c.g), 1.0);
+    float3 color = ycbcr_to_rgb(y, c.r, c.g);
+    if (pc.extent != 0u) {
+      const float2 extent = float2(pc.extent & 0xFFFFu, pc.extent >> 16u);
+      color *= pc.light.sample_level(input.position.xy / extent, 0.0).rgb;
+    }
+    return float4(color, 1.0);
 }

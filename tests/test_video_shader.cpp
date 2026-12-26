@@ -102,7 +102,8 @@ struct Rendered {
 draw(gfx::device &device, gfx::shader_handle shader, gfx::texture_handle luma,
      gfx::texture_handle chroma, gfx::texture_handle target,
      gfx::sampler_handle sampler, const float kr = 0.2126f,
-     const float kb = 0.0722f, const u32 full_range = 0) {
+     const float kb = 0.0722f, const u32 full_range = 0,
+     const gfx::texture_handle light = {}) {
   const gfx::pipeline_handle pipeline = nxe::test::compile_pipeline(
       device, {
                   .name = "video",
@@ -123,6 +124,11 @@ draw(gfx::device &device, gfx::shader_handle shader, gfx::texture_handle luma,
   push.luma_weights[0] = kr;
   push.luma_weights[1] = kb;
   push.full_range = full_range;
+  if (light.valid()) {
+    push.light = NxTexture2D<float4>::from_indices(
+        gfx::texture_index(device, light), sampler_index);
+    push.extent = TARGET | TARGET << 16u;
+  }
 
   gfx::command_list *cmd = nullptr;
   if ((cmd = gfx::begin_headless_frame(device)) == nullptr) {
@@ -314,6 +320,62 @@ TEST_CASE("video shader: the chroma channels convert, right way up") {
 
   gfx::destroy_texture(device, target);
   gfx::destroy_sampler(device, sampler);
+  gfx::destroy_texture(device, chroma);
+  gfx::destroy_texture(device, luma);
+  gfx::destroy_shader(device, shader);
+}
+
+TEST_CASE("video shader: the light over the target scales the picture under "
+          "it") {
+  TestDevice fixture;
+  if (!fixture.ready)
+    SKIP_NO_DEVICE();
+  gfx::device &device = fixture.device;
+
+  const gfx::shader_handle shader = load_video(device);
+  if (!shader.valid())
+    SKIP_UNBUILT("shaders are not built in this configuration");
+
+  const gfx::texture_handle luma =
+      make_luma(device, std::vector<u8>(TARGET * TARGET, 235u));
+  const gfx::texture_handle chroma = make_chroma(device, 128u, 128u);
+  // One light over the left half, none over the right.
+  std::vector<u8> texels(nx::cast<usize>(TARGET) * TARGET * 4);
+  for (u32 row = 0; row < TARGET; ++row)
+    for (u32 col = 0; col < TARGET / 2; ++col) {
+      texels[texel(row, col) + 0] = 128u;
+      texels[texel(row, col) + 1] = 64u;
+      texels[texel(row, col) + 2] = 255u;
+    }
+  const gfx::texture_handle light =
+      upload(device, gfx::format::RGBA8_UNORM, TARGET, TARGET, TARGET * 4,
+             texels, "light");
+  gfx::wait_uploads(device);
+  REQUIRE(luma.valid());
+  REQUIRE(chroma.valid());
+  REQUIRE(light.valid());
+
+  const gfx::sampler_handle sampler =
+      gfx::create_sampler(device, {.name = "video"});
+  REQUIRE(sampler.valid());
+  const gfx::texture_handle target = make_target(device);
+  REQUIRE(target.valid());
+
+  const Rendered r = draw(device, shader, luma, chroma, target, sampler,
+                          0.2126f, 0.0722f, 0, light);
+  REQUIRE(r.ok);
+  const u8 *const left = r.pixels.data + texel(TARGET / 2, 1);
+  CHECK(std::abs(left[0] - 128) <= 2);
+  CHECK(std::abs(left[1] - 64) <= 2);
+  CHECK(std::abs(left[2] - 255) <= 2);
+  const u8 *const right = r.pixels.data + texel(TARGET / 2, TARGET - 2);
+  CHECK(right[0] == 0u);
+  CHECK(right[1] == 0u);
+  CHECK(right[2] == 0u);
+
+  gfx::destroy_texture(device, target);
+  gfx::destroy_sampler(device, sampler);
+  gfx::destroy_texture(device, light);
   gfx::destroy_texture(device, chroma);
   gfx::destroy_texture(device, luma);
   gfx::destroy_shader(device, shader);

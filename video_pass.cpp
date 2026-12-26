@@ -15,16 +15,22 @@ namespace rg = nxe::rg;
 void VideoRenderer::draw(gfx::device &device, rg::RenderGraph &graph,
                          const rg::TextureId target,
                          const gfx::pipeline_handle pipeline,
-                         const std::span<const VideoDraw> draws) {
+                         const std::span<const VideoDraw> draws,
+                         const nxe::SceneLight2D &light) {
   if (draws.empty() || !pipeline.valid() || !target.valid())
     return;
 
   nx::vector<VideoDraw> local(draws.begin(), draws.end());
   graph.add_pass(
-      "video.draw",
-      rg::SetupFn([target](rg::Builder &builder) { builder.color(0, target); }),
-      rg::ExecuteFn([pipeline, &device, local = std::move(local)](
-                        gfx::command_list &cmd, const rg::Resources &) {
+      "video.draw", rg::SetupFn([target, light](rg::Builder &builder) {
+        builder.color(0, target);
+        light.read(builder);
+      }),
+      rg::ExecuteFn([pipeline, &device, light,
+                     local = std::move(local)](gfx::command_list &cmd,
+                                               const rg::Resources &resources) {
+        ::GpuLit2D lit = {};
+        light.resolve(device, resources, lit);
         gfx::bind_pipeline(cmd, pipeline);
         for (const VideoDraw &d : local) {
           GpuVideoPush push;
@@ -36,6 +42,8 @@ void VideoRenderer::draw(gfx::device &device, rg::RenderGraph &graph,
           push.chroma = NxTexture2D<float4>::from_indices(
               gfx::texture_index(device, d.chroma), d.sampler_index);
           push.full_range = d.colour.full_range ? 1u : 0u;
+          push.extent = lit.extent;
+          push.light = lit.gathered;
           gfx::push_constants(cmd, &push, sizeof(push));
           gfx::draw(cmd, 6);
         }

@@ -15,6 +15,11 @@ struct GpuVideoPush {
   NxTexture2D<float4> luma = {};
   NxTexture2D<float4> chroma = {};
   uint full_range = 0u;
+  /// The light over the target, which is `extent` large (width | height <<
+  /// 16), or 0 for a picture nothing lights.
+  uint extent = 0u;
+  NxTexture2D<float4> light = {};
   uint _pad0 = 0u;
+  uint2 _pad1 = uint2(0u, 0u);
 };
-NX_SHARED_SIZE(GpuVideoPush, 48);
+NX_SHARED_SIZE(GpuVideoPush, 64);

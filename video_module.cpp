@@ -724,6 +724,8 @@ private:
       draws.push_back(draw);
     }
 
+    if (context.light_only())
+      return;
     const nxe::rg::TextureId target = context.target(nxe::TARGET_SCENE_COLOR);
     const nxe::PipelineLoadRequest request = m_pipelines.request(
         graph.format(target), 1u, [&ctx](const gfx::format color, u32) {
@@ -736,7 +738,8 @@ private:
           return ctx.load_graphics_pipeline_async(SHADER, desc);
         });
     m_renderer.draw(device, graph, target, ctx.loaded_pipeline(request),
-                    std::span<const VideoDraw>(draws.data(), draws.size()));
+                    std::span<const VideoDraw>(draws.data(), draws.size()),
+                    context.light());
   }
 
   /// Makes the GPU half of what @p clip finished opening. It draws from then

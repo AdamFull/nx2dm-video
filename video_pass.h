@@ -3,6 +3,7 @@
 #include "video/video_interop.h"
 #include "video/video_source.h"
 
+#include "app/rendering/scene_light2d.h"
 #include "nx/gfx/bindless.h"
 #include "nx/gfx/gfx.h"
 #include "nx/gfx/shaders/texture.hpp"
@@ -48,7 +49,8 @@ public:
   /// destroy it.
   void draw(nx::gfx::device &device, nxe::rg::RenderGraph &graph,
             nxe::rg::TextureId target, nx::gfx::pipeline_handle pipeline,
-            std::span<const VideoDraw> draws);
+            std::span<const VideoDraw> draws,
+            const nxe::SceneLight2D &light = {});
 };
 
 } // namespace nxm::video
