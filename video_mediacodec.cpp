@@ -147,12 +147,12 @@ public:
     m_started = true;
 
     if (!decode_one(m_pending)) {
-      nx::logw("video: MediaCodec produced no readable frame for '{}'", path);
+      nx::logw("video: MediaCodec produced no readable frame for a {}x{} clip",
+               m_width, m_height);
       return false;
     }
     m_has_pending = true;
-    nx::logd("video: '{}' MediaCodec {} {}x{}", path, m_mime, m_width,
-             m_height);
+    nx::logd("video: MediaCodec {} {}x{}", m_mime, m_width, m_height);
     return true;
   }
 
