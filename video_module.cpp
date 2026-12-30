@@ -15,6 +15,7 @@
 #include "app/engine.h"
 #include "app/module_system/module.h"
 #include "app/rendering/gpu_pipelines.h"
+#include "app/rendering/render_context.h"
 #include "audio/mixer.h"
 #include "audio/stream.h"
 #include "rendering/render2d/frame_packet.h"
